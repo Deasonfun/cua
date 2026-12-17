@@ -42,6 +42,11 @@
 //! reported as "consent may still be pending" (fallback-eligible), never
 //! as a user denial.
 //!
+//! Every phase of the route is bounded: the session-bus connect and the
+//! PermissionStore lookup each get the probe-sized deadline (a wedged
+//! `DBUS_SESSION_BUS_ADDRESS` socket must not block capture forever), and
+//! the request itself gets the consent-aware deadline above.
+//!
 //! The portal writes a file URI, which is read then deleted so the temp
 //! directory does not accumulate one PNG per call.
 
@@ -353,8 +358,27 @@ async fn lookup_screenshot_permission(
             reply.body().deserialize()?;
         Ok::<_, zbus::Error>(permissions)
     };
+    classify_lookup_result(lookup, app_id).await
+}
+
+/// Bound the PermissionStore `Lookup` by [`super::portal::PROBE_TIMEOUT`]
+/// and classify its answer. The lookup future is a parameter so the error
+/// and timeout arms are unit-testable without a bus (the review found them
+/// untested): a failed or timed-out lookup is [`PermissionState::Unknown`]
+/// — never Granted (which would skip the consent deadline) and never a
+/// refusal.
+async fn classify_lookup_result(
+    lookup: impl Future<Output = Result<HashMap<String, Vec<String>>, zbus::Error>>,
+    app_id: &str,
+) -> PermissionState {
     match tokio::time::timeout(super::portal::PROBE_TIMEOUT, lookup).await {
-        Err(_) => PermissionState::Unknown,
+        Err(_) => {
+            tracing::debug!(
+                "PermissionStore Lookup timed out after {:?}; treating the decision as unknown",
+                super::portal::PROBE_TIMEOUT
+            );
+            PermissionState::Unknown
+        }
         Ok(Err(e)) => {
             tracing::debug!(
                 "PermissionStore Lookup failed ({e}); treating the decision as unknown"
@@ -468,7 +492,20 @@ async fn portal_capture() -> anyhow::Result<Option<Vec<u8>>> {
 /// connection, read the stored decision, and issue the portal request
 /// directly from this process.
 async fn portal_capture_direct(app_id: &str) -> anyhow::Result<Option<Vec<u8>>> {
-    let prepared = match prepare_portal_request(app_id).await {
+    portal_capture_direct_with(super::portal::fresh_session_connection(), app_id).await
+}
+
+/// [`portal_capture_direct`] with an injectable connect future, so the
+/// paused-time tests can drive a stalled or failing session bus through the
+/// real function. The connect phase is bounded (see
+/// [`prepare_portal_request_with`]); a connect failure or timeout is
+/// "portal unavailable" (`Ok(None)`) so the cascade falls through, never a
+/// hang and never a terminal refusal.
+async fn portal_capture_direct_with(
+    connect: impl Future<Output = anyhow::Result<zbus::Connection>>,
+    app_id: &str,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let prepared = match prepare_portal_request_with(connect, app_id).await {
         Ok(prepared) => prepared,
         Err(e) => return Ok(unavailable(e)),
     };
@@ -506,29 +543,37 @@ async fn portal_capture_via_helper() -> Option<anyhow::Result<Option<Vec<u8>>>> 
     };
     let unit = helper_unit_name();
     tracing::debug!("portal Screenshot helper: requesting the portal from transient unit {unit}");
-    let stdout_path = std::env::temp_dir().join(format!("cua-portal-helper-{unit}.out"));
-    let stderr_path = std::env::temp_dir().join(format!("cua-portal-helper-{unit}.err"));
-    let stdout_file = match std::fs::File::create(&stdout_path) {
-        Ok(file) => file,
-        Err(e) => {
-            tracing::warn!(
-                "portal Screenshot helper: cannot create {} ({e})",
-                stdout_path.display()
-            );
-            return None;
-        }
-    };
-    let stderr_file = match std::fs::File::create(&stderr_path) {
-        Ok(file) => file,
-        Err(e) => {
-            let _ = std::fs::remove_file(&stdout_path);
-            tracing::warn!(
-                "portal Screenshot helper: cannot create {} ({e})",
-                stderr_path.display()
-            );
-            return None;
-        }
-    };
+    // Unpredictable, owner-only capture files: a random suffix keeps the
+    // names unguessable on a shared host, `create_new` refuses a pre-existing
+    // path or symlink instead of following or truncating it, and 0600 keeps
+    // the captures owner-only regardless of the process umask.
+    let suffix = random_suffix();
+    let dir = std::env::temp_dir();
+    let (stdout_path, stdout_file) =
+        match create_helper_temp_file(&dir, &format!("cua-portal-helper-{unit}-{suffix}.out")) {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!(
+                    "portal Screenshot helper: cannot create {} ({e})",
+                    dir.join(format!("cua-portal-helper-{unit}-{suffix}.out"))
+                        .display()
+                );
+                return None;
+            }
+        };
+    let (stderr_path, stderr_file) =
+        match create_helper_temp_file(&dir, &format!("cua-portal-helper-{unit}-{suffix}.err")) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = std::fs::remove_file(&stdout_path);
+                tracing::warn!(
+                    "portal Screenshot helper: cannot create {} ({e})",
+                    dir.join(format!("cua-portal-helper-{unit}-{suffix}.err"))
+                        .display()
+                );
+                return None;
+            }
+        };
     // `systemd-run --user --scope` places the helper in a fresh transient
     // user scope (`run-cua-portal-<pid>-<nanos>.scope`) that xdg-desktop-portal
     // does not classify as an app, and passes the session-bus/runtime
@@ -615,6 +660,44 @@ fn helper_unit_name() -> String {
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     format!("{HELPER_UNIT_PREFIX}{}-{nanos}.scope", std::process::id())
+}
+
+/// A random hex suffix for the helper's capture files so their names are not
+/// guessable from the pid alone. Read from `/dev/urandom`; falls back to a
+/// nanosecond timestamp if that is unavailable. Either way the files are
+/// still created exclusively, so a guessable name only costs a safe direct
+/// fallback, never a symlink redirect.
+fn random_suffix() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 8];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        if file.read_exact(&mut bytes).is_ok() {
+            return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:016x}")
+}
+
+/// Create one of the helper's capture files exclusively: `create_new` (with
+/// `O_EXCL`) refuses a pre-existing path or symlink instead of following or
+/// truncating it, and `mode(0o600)` keeps the capture owner-only regardless
+/// of the process umask. Returns the path and the open file.
+fn create_helper_temp_file(
+    dir: &std::path::Path,
+    name: &str,
+) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(name);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    Ok((path, file))
 }
 
 /// The last parsable JSON line of the helper's stdout. The helper prints
@@ -710,7 +793,31 @@ async fn helper_capture_async() -> HelperOutcome {
 async fn prepare_portal_request(
     app_id: &str,
 ) -> Result<(zbus::Connection, PermissionState), anyhow::Error> {
-    let connection = super::portal::fresh_session_connection().await?;
+    prepare_portal_request_with(super::portal::fresh_session_connection(), app_id).await
+}
+
+/// [`prepare_portal_request`] with an injectable connect future, so the
+/// paused-time tests can drive a stalled or failing session bus without a
+/// real socket. The connect phase is bounded by
+/// [`super::portal::PROBE_TIMEOUT`]: zbus has no connect timeout of its own
+/// (the auth handshake carries no timer), so a stale
+/// `DBUS_SESSION_BUS_ADDRESS` socket that accepts but never speaks must not
+/// block capture indefinitely — it fails as "portal unavailable" and the
+/// cascade falls through.
+async fn prepare_portal_request_with(
+    connect: impl Future<Output = anyhow::Result<zbus::Connection>>,
+    app_id: &str,
+) -> Result<(zbus::Connection, PermissionState), anyhow::Error> {
+    let connection = match tokio::time::timeout(super::portal::PROBE_TIMEOUT, connect).await {
+        Err(_) => {
+            return Err(anyhow::anyhow!(
+                "xdg-desktop-portal session bus connect timed out after {:?} \
+                 (stale or wedged DBUS_SESSION_BUS_ADDRESS?)",
+                super::portal::PROBE_TIMEOUT
+            ));
+        }
+        Ok(result) => result?,
+    };
     let permission = lookup_screenshot_permission(&connection, app_id).await;
     Ok((connection, permission))
 }
@@ -1318,5 +1425,136 @@ mod tests {
         .to_string();
         assert!(message.starts_with("xdg-desktop-portal Screenshot denied"));
         assert!(!message.contains("Settings -> Privacy -> Screenshots"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_capture_pending_connect_is_unavailable_not_a_hang() {
+        // Review finding 1: a session-bus connect that never completes (a
+        // stale `DBUS_SESSION_BUS_ADDRESS` socket that accepts but never
+        // speaks) must not block capture. The connect phase is bounded by
+        // PROBE_TIMEOUT, and the failure is a "portal unavailable" (Ok(None))
+        // the cascade falls through on — never a hang, never a terminal
+        // refusal.
+        let start = tokio::time::Instant::now();
+        let outcome = portal_capture_direct_with(
+            std::future::pending::<anyhow::Result<zbus::Connection>>(),
+            "org.gnome.Calculator",
+        )
+        .await
+        .expect("unavailable is Ok(None), not Err");
+        assert!(outcome.is_none(), "a wedged bus is fallback-eligible");
+        assert!(start.elapsed() >= crate::wayland::portal::PROBE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prepare_pending_connect_times_out_with_a_clear_reason() {
+        // The bounded connect failure must be actionable: it names the
+        // timeout and the environment variable that usually causes it.
+        let result = prepare_portal_request_with(
+            std::future::pending::<anyhow::Result<zbus::Connection>>(),
+            "",
+        )
+        .await;
+        let message = result
+            .expect_err("a pending connect must fail, not hang")
+            .to_string();
+        assert!(
+            message.contains("timed out"),
+            "unexpected message: {message}"
+        );
+        assert!(
+            message.contains("DBUS_SESSION_BUS_ADDRESS"),
+            "unexpected message: {message}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permission_store_lookup_timeout_is_unknown() {
+        // Review finding 2: a wedged PermissionStore must not hold the
+        // capture. The Lookup is bounded, and a timeout classifies as
+        // Unknown — never Granted (which would skip the consent deadline)
+        // and never a refusal.
+        let start = tokio::time::Instant::now();
+        let state = classify_lookup_result(
+            std::future::pending::<Result<HashMap<String, Vec<String>>, zbus::Error>>(),
+            "",
+        )
+        .await;
+        assert_eq!(state, PermissionState::Unknown);
+        assert!(start.elapsed() >= crate::wayland::portal::PROBE_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn permission_store_lookup_error_is_unknown() {
+        // A transport failure (the store vanished mid-session) is Unknown
+        // too: the request still goes out and the portal decides, with the
+        // neutral refusal wording.
+        let state = classify_lookup_result(
+            async { Err(zbus::Error::Failure("PermissionStore vanished".into())) },
+            "",
+        )
+        .await;
+        assert_eq!(state, PermissionState::Unknown);
+    }
+
+    #[tokio::test]
+    async fn permission_store_lookup_success_maps_the_stored_decision() {
+        // The extracted classifier's happy path: a stored `yes` for the
+        // requesting app ID is Granted; an ID with no entry is Unset.
+        let mut stored = HashMap::new();
+        stored.insert("org.gnome.Calculator".to_owned(), vec!["yes".to_owned()]);
+        let granted =
+            classify_lookup_result(async move { Ok(stored) }, "org.gnome.Calculator").await;
+        assert_eq!(granted, PermissionState::Granted);
+
+        let missing =
+            classify_lookup_result(async { Ok(HashMap::new()) }, "org.gnome.Calculator").await;
+        assert_eq!(missing, PermissionState::Unset);
+    }
+
+    #[test]
+    fn helper_temp_files_are_exclusive_and_owner_only() {
+        // Review finding 3: helper capture files must not be predictable
+        // names with default permissions. create_new refuses a pre-existing
+        // path or symlink, and the file is owner-only (0600).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = "cua-portal-helper-test.out";
+        let (path, _file) = create_helper_temp_file(dir.path(), name).expect("first create");
+        assert_eq!(path, dir.path().join(name));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = std::fs::metadata(&path).expect("metadata").mode() & 0o777;
+            assert_eq!(mode & 0o077, 0, "helper capture must be owner-only");
+        }
+
+        // A second create at the same path is refused (never truncates).
+        let error = create_helper_temp_file(dir.path(), name)
+            .expect_err("create_new refuses an existing path");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // A pre-created symlink is refused, and its target is left untouched.
+        let target = dir.path().join("victim");
+        std::fs::write(&target, b"untouched").expect("write victim");
+        let link_name = "cua-portal-helper-link.out";
+        std::os::unix::fs::symlink(&target, dir.path().join(link_name)).expect("symlink");
+        let error = create_helper_temp_file(dir.path(), link_name)
+            .expect_err("create_new refuses a symlink");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).expect("read victim"), b"untouched");
+    }
+
+    #[test]
+    fn helper_temp_name_suffix_is_random() {
+        // Consecutive suffixes differ, so the capture file names are not
+        // guessable from the pid alone.
+        let first = random_suffix();
+        let second = random_suffix();
+        assert_ne!(first, second, "consecutive random suffixes must differ");
+        assert!(
+            first.len() >= 8,
+            "suffix should carry real entropy: {first}"
+        );
     }
 }
