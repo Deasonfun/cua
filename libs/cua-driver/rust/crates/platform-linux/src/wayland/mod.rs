@@ -1819,8 +1819,11 @@ impl DisplayRoute {
                     Outcome::NotApplicable
                 }
             },
-            // GNOME, KDE, COSMIC fallback. Asks once and saves the answer; the
-            // request has a 30-second deadline, after which X11 is tried.
+            // GNOME, KDE, COSMIC fallback. Asks once and saves the answer;
+            // the request has a deadline (30s, or 120s while a first-use
+            // consent prompt may still be pending), after which X11 is tried.
+            // Requests from an `app-*.scope` are routed through a helper in a
+            // non-app transient scope (see `portal_screenshot`).
             DisplayRoute::Portal => portal_route(portal_screenshot::screenshot_via_portal),
             DisplayRoute::X11Root => crate::capture::screenshot_display_bytes_x11().into(),
         }
@@ -6646,6 +6649,7 @@ mod tests {
                     rt.block_on(portal_screenshot::request_outcome(
                         async { outcome.take().expect("one portal request") },
                         portal_screenshot::SCREENSHOT_TIMEOUT,
+                        &portal_screenshot::RefusalDiagnostics::default(),
                     ))
                 }),
                 DisplayRoute::X11Root => {
@@ -6662,7 +6666,7 @@ mod tests {
     fn portal_unavailable_falls_through_to_x11() {
         for unavailable in [
             ashpd::Error::NoResponse.into(),
-            portal_screenshot::RequestError::Connect(anyhow::anyhow!("session bus unreachable")),
+            ashpd::Error::ParseError("session bus unreachable").into(),
         ] {
             let (result, x11_called) = portal_tail(Err(unavailable));
             assert_eq!(result.unwrap(), b"x11-root");

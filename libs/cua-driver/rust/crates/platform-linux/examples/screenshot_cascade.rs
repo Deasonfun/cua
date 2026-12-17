@@ -15,6 +15,16 @@
 use std::io::Write as _;
 
 fn main() {
+    // Helper entry for app-scope portal capture; mirrors the driver's
+    // platform_main early-exit hook (see portal_screenshot). Must run
+    // before anything else so the re-exec'd helper never starts the
+    // full cascade and recurses.
+    if let Some(code) =
+        platform_linux::wayland::portal_screenshot::run_portal_screenshot_helper_if_requested()
+    {
+        std::process::exit(code);
+    }
+
     // Bare tracing subscriber so the debug! lines from the cascade tiers
     // show up.
     let _ = tracing_subscriber::FmtSubscriber::builder()

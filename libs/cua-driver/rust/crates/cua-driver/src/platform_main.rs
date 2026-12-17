@@ -190,6 +190,16 @@ impl PlatformMainHooks for Platform {
         {
             return Some(code);
         }
+        // A portal Screenshot request issued from an `app-*.scope` is routed
+        // through this executable re-spawned in a non-app transient scope
+        // (see `platform_linux::wayland::portal_screenshot`). The helper
+        // only acts when the parent passed its private argv flag.
+        #[cfg(target_os = "linux")]
+        if let Some(code) =
+            platform_linux::wayland::portal_screenshot::run_portal_screenshot_helper_if_requested()
+        {
+            return Some(code);
+        }
         None
     }
 
