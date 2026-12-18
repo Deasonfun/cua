@@ -171,6 +171,21 @@ fn shell_owner_with_min_version(min_version: Option<u32>, deadline: Instant) -> 
     select_shell_owner(&probe, min_version)
 }
 
+/// The verified helper owner plus the PID of the attested GNOME Shell process
+/// hosting it (see [`select_shell_owner_with_pid`]). The two are resolved by
+/// the same attestation, so a caller that gets an owner always gets the
+/// Shell's PID and can exclude the Shell's own toplevels from a snapshot.
+fn shell_owner_with_pid(require_browser_api: bool, deadline: Instant) -> Option<(String, u32)> {
+    let probe = SessionShellProbe {
+        deadline,
+        recheck_after_version_timeout: false,
+    };
+    select_shell_owner_with_pid(
+        &probe,
+        require_browser_api.then_some(BROWSER_HELPER_API_VERSION),
+    )
+}
+
 /// Session-bus and procfs observations behind [`select_shell_owner`]. The
 /// selection rules live in that function so they can be tested without a
 /// running Shell; this trait only reads the facts.
@@ -186,10 +201,22 @@ trait ShellOwnerProbe {
 }
 
 fn select_shell_owner<P: ShellOwnerProbe>(probe: &P, min_version: Option<u32>) -> Option<String> {
-    let (owner, version) = attest_shell_owner(probe, min_version.is_some())?;
+    select_shell_owner_with_pid(probe, min_version).map(|(owner, _shell_pid)| owner)
+}
+
+/// Like [`select_shell_owner`], but also returns the PID of the attested
+/// GNOME Shell process hosting the helper. That PID is what identifies the
+/// Shell's own toplevels in a `GetRects` snapshot (the DING desktop-icons
+/// helper, among them), which snapshot consumers must exclude from window
+/// enumeration and the topmost comparison.
+fn select_shell_owner_with_pid<P: ShellOwnerProbe>(
+    probe: &P,
+    min_version: Option<u32>,
+) -> Option<(String, u32)> {
+    let (owner, version, shell_pid) = attest_shell_owner(probe, min_version.is_some())?;
     min_version
         .is_none_or(|minimum| version.is_some_and(|version| version >= minimum))
-        .then_some(owner)
+        .then_some((owner, shell_pid))
 }
 
 /// The helper is trusted only when its unique owner is also the owner of
@@ -199,10 +226,15 @@ fn select_shell_owner<P: ShellOwnerProbe>(probe: &P, min_version: Option<u32>) -
 /// compositor. Every name and credential check is repeated after the optional
 /// version call, so a re-owned name or recycled PID refuses and a returned
 /// version belongs to the attested owner.
+///
+/// Alongside the owner and its version, the attested owner's PID is returned:
+/// it identifies the GNOME Shell process hosting the helper, which is what
+/// lets snapshot consumers tell the Shell's own toplevels (the DING
+/// desktop-icons helper, among them) apart from app windows.
 fn attest_shell_owner<P: ShellOwnerProbe>(
     probe: &P,
     read_version: bool,
-) -> Option<(String, Option<u32>)> {
+) -> Option<(String, Option<u32>, u32)> {
     let unique_owner = |name: &str| {
         probe
             .name_owner(name)
@@ -238,7 +270,7 @@ fn attest_shell_owner<P: ShellOwnerProbe>(
     {
         return None;
     }
-    Some((owner, version))
+    Some((owner, version, pid))
 }
 
 /// The live session bus, with every call sharing the caller's `deadline`.
@@ -382,8 +414,8 @@ pub enum WindowCapture {
 fn window_capture_owner<P: ShellOwnerProbe>(probe: &P) -> Result<String, WindowCapture> {
     match attest_shell_owner(probe, true) {
         None => Err(WindowCapture::NoHelper),
-        Some((owner, Some(api))) if api >= WINDOW_CAPTURE_API_VERSION => Ok(owner),
-        Some((_, api)) => Err(WindowCapture::HelperTooOld { api }),
+        Some((owner, Some(api), _shell_pid)) if api >= WINDOW_CAPTURE_API_VERSION => Ok(owner),
+        Some((_, api, _shell_pid)) => Err(WindowCapture::HelperTooOld { api }),
     }
 }
 
@@ -604,9 +636,18 @@ fn select_window(windows: Vec<WindowInfo>, window_id: Option<u64>) -> Option<Win
 /// can exhaust the bounded registry walk and hide every healthy toplevel. The
 /// shell already owns the authoritative stacking list, geometry, visibility,
 /// title, and PID, so use that metadata directly for `list_windows`.
+///
+/// Toplevels owned by the attested GNOME Shell process itself (the DING
+/// desktop-icons helper, among them) are excluded by their pid: they are not
+/// capturable app windows. Windows whose owner Mutter cannot resolve stay in
+/// the list.
 pub fn list_windows(filter_pid: Option<u32>) -> Option<Vec<WindowInfo>> {
-    let raw = gdbus_call("GetRects", &[], operation_deadline(CALL_CAP))?;
-    parse_windows(&raw, filter_pid)
+    let deadline = operation_deadline(CALL_CAP);
+    let (owner, shell_pid) = shell_owner_with_pid(false, deadline)?;
+    let raw = transport::call(&owner, PATH, &format!("{IFACE}.GetRects"), &[], deadline)?;
+    let mut windows = parse_windows(&raw, filter_pid)?;
+    windows.retain(|window| !is_shell_owned_toplevel(window.pid, Some(shell_pid)));
+    Some(windows)
 }
 
 /// Return one compositor-attested GNOME window only when the current helper
@@ -639,13 +680,15 @@ pub fn capture_refused_session() -> bool {
 /// The attested `GetRects` record for `window_id` plus whether that
 /// record is the topmost window of the same snapshot.
 ///
-/// The snapshot is always the helper's FULL unfiltered stacking list:
-/// every listed window — including windows whose pid Mutter reports as
+/// The snapshot is the helper's FULL stacking list minus the attested GNOME
+/// Shell's own toplevels (excluded by their pid in [`trusted_shell_windows`]):
+/// every remaining window — including windows whose pid Mutter reports as
 /// unknown — participates in the topmost proof. `pid`, when the caller
 /// supplied one, only binds the matched target to that process; a
 /// pid-unknown window can never be a pid-bound target. `None` matches
 /// on the stable id alone. A duplicated id is never authoritative and
-/// answers `None`, like [`trusted_window_for_id`].
+/// answers `None`, like [`trusted_window_for_id`]. A target owned by the
+/// Shell itself is not in the snapshot at all and answers `None`.
 ///
 /// The topmost proof comes from the same snapshot as the geometry, so
 /// the two cannot disagree: under the shared stacking contract (a
@@ -655,20 +698,24 @@ pub fn capture_refused_session() -> bool {
 /// never frontmost.
 pub fn attested_topmost_window(window_id: u64, pid: Option<u32>) -> Option<(WindowInfo, bool)> {
     shell_sequence_id(window_id)?;
-    // The topmost proof must run against the FULL stacking snapshot. A
-    // pid-filtered list contains only the target application's own windows,
-    // so a covering window from another application would be invisible and
-    // the target would be vacuously "topmost" (the wiring bug H-090's live
-    // verification caught). Filter nothing here; the pid check in
-    // [`attested_topmost_proof`] still binds the target to its process.
+    // The topmost proof must run against the FULL stacking snapshot, minus
+    // the attested Shell's own toplevels. A pid-filtered list contains only
+    // the target application's own windows, so a covering window from
+    // another application would be invisible and the target would be
+    // vacuously "topmost" (the wiring bug H-090's live verification
+    // caught). Filter nothing here beyond the Shell-owned exclusion inside
+    // [`trusted_shell_windows`]; the pid check in [`attested_topmost_proof`]
+    // still binds the target to its process.
     let windows = trusted_shell_windows(None, operation_deadline(CALL_CAP))?;
     attested_topmost_proof(&windows, window_id, pid)
 }
 
 /// The pure identity + topmost proof of [`attested_topmost_window`] over an
 /// already-read stacking snapshot, so the wiring is hermetically testable.
-/// `windows` must be the helper's unfiltered `GetRects` snapshot: the
-/// frontmost verdict is only meaningful against every listed window.
+/// `windows` must be the helper's `GetRects` snapshot with the attested
+/// GNOME Shell's own toplevels excluded (as [`trusted_shell_windows`]
+/// delivers): the frontmost verdict is only meaningful against every
+/// remaining listed window.
 fn attested_topmost_proof(
     windows: &[ShellWindow],
     window_id: u64,
@@ -686,11 +733,30 @@ fn attested_topmost_proof(
     Some((target.info.clone(), frontmost))
 }
 
+/// Whether a toplevel's pid is the attested GNOME Shell process itself.
+///
+/// GNOME Shell hosts its own toplevels — the DING desktop-icons helper is
+/// one — and they always sit above every app window in the stacking order,
+/// so a strict topmost proof could never pass for a focused app window.
+/// Only an exact pid equality with the attested Shell owner pid excludes a
+/// toplevel: a window whose owner Mutter cannot resolve (`pid: None`) is
+/// never shell-owned and stays in the snapshot and the stacking comparison
+/// (H-090), and titles and sizes are never evidence.
+fn is_shell_owned_toplevel(window_pid: Option<u32>, shell_owner_pid: Option<u32>) -> bool {
+    shell_owner_pid.is_some_and(|owner_pid| window_pid == Some(owner_pid))
+}
+
 /// Whether `target` is the topmost window of `windows` under the shared
 /// stacking contract: a higher `z_index` is closer to the front, so the
 /// target must carry a reported stacking index strictly higher than
 /// every other listed window, and every other window must report one.
 /// Array position is never stacking evidence.
+///
+/// The comparison set is the caller's snapshot: callers exclude the
+/// attested GNOME Shell's own toplevels before the proof runs (see
+/// [`trusted_shell_windows`]), so a Shell-owned window stacked above the
+/// target cannot defeat the proof, while every other listed window —
+/// including owner-unknown windows — still can.
 fn is_topmost(target: &WindowInfo, windows: &[ShellWindow]) -> bool {
     let Some(z_index) = target.z_index else {
         return false;
@@ -762,9 +828,19 @@ fn focused_window(windows: &[ShellWindow]) -> anyhow::Result<Option<(Option<u32>
     Ok(Some((focused.info.pid, id)))
 }
 
+/// The verified helper's `GetRects` snapshot, with toplevels owned by the
+/// attested GNOME Shell process excluded by their pid (see
+/// [`is_shell_owned_toplevel`]). Every consumer of this snapshot sees the
+/// same filtered list: window enumeration and frontmost selection, the
+/// topmost proof behind [`attested_topmost_window`], and the post-portal
+/// revalidation, which re-reads this same function. Windows whose owner
+/// Mutter cannot resolve stay in the snapshot (H-090).
 fn trusted_shell_windows(filter_pid: Option<u32>, deadline: Instant) -> Option<Vec<ShellWindow>> {
-    let raw = trusted_gdbus_call("GetRects", &[], deadline)?;
-    parse_shell_windows(&raw, filter_pid)
+    let (owner, shell_pid) = shell_owner_with_pid(true, deadline)?;
+    let raw = transport::call(&owner, PATH, &format!("{IFACE}.GetRects"), &[], deadline)?;
+    let mut windows = parse_shell_windows(&raw, filter_pid)?;
+    windows.retain(|window| !is_shell_owned_toplevel(window.info.pid, Some(shell_pid)));
+    Some(windows)
 }
 
 /// Ask GNOME Shell to focus and raise one stable-sequence window.
@@ -1129,6 +1205,110 @@ mod tests {
     }
 
     #[test]
+    fn shell_owned_toplevels_never_defeat_the_frontmost_proof() {
+        // Live GNOME 50 repro (H-093): the helper snapshot includes
+        // gnome-shell-owned toplevels — the DING desktop-icons helper, 8x8,
+        // empty title — always at the top of the stacking order, so the
+        // focused app window could never be strictly above every listed
+        // window and capture failed closed with surface_identity_unproven.
+        // The attested Shell owner pid excludes them exactly the way
+        // trusted_shell_windows and list_windows wire the exclusion.
+        const SHELL_PID: u32 = 5112;
+        let raw = r#"[
+            {"id":15,"pid":4242,"title":"Mozilla Firefox","x":0,"y":0,"w":1280,"h":800,"visible":true,"minimized":false,"stacking":6},
+            {"id":116,"pid":5112,"title":"","x":658,"y":4,"w":8,"h":8,"visible":true,"minimized":false,"stacking":7}
+        ]"#;
+        let mut windows = parse_shell_windows(raw, None).expect("valid helper response");
+        assert_eq!(
+            windows.len(),
+            2,
+            "the raw snapshot still lists both toplevels"
+        );
+        windows.retain(|window| !is_shell_owned_toplevel(window.info.pid, Some(SHELL_PID)));
+        assert_eq!(
+            windows.len(),
+            1,
+            "only the Shell's own toplevel is excluded"
+        );
+
+        let (info, frontmost) = attested_topmost_proof(&windows, 15, Some(4242)).unwrap();
+        assert_eq!(info.xid, 15);
+        assert!(
+            frontmost,
+            "a Shell-owned 8x8 toplevel above the app window must not defeat the proof"
+        );
+
+        // A snapshot of only Shell-owned toplevels yields no capturable
+        // app window.
+        let raw = r#"[
+            {"id":116,"pid":5112,"title":"","x":658,"y":4,"w":8,"h":8,"visible":true,"minimized":false,"stacking":7}
+        ]"#;
+        let mut windows = parse_shell_windows(raw, None).expect("valid helper response");
+        windows.retain(|window| !is_shell_owned_toplevel(window.info.pid, Some(SHELL_PID)));
+        assert!(windows.is_empty());
+
+        // Exclusion is exact-pid equality only: a covering window from
+        // another application is not Shell-owned and still defeats the
+        // proof.
+        let raw = r#"[
+            {"id":40,"pid":4242,"title":"Target","x":10,"y":10,"w":640,"h":480,"visible":true,"minimized":false,"stacking":6},
+            {"id":41,"pid":9999,"title":"Other app","x":0,"y":0,"w":800,"h":600,"visible":true,"minimized":false,"stacking":7}
+        ]"#;
+        let mut windows = parse_shell_windows(raw, None).expect("valid helper response");
+        windows.retain(|window| !is_shell_owned_toplevel(window.info.pid, Some(SHELL_PID)));
+        assert_eq!(
+            windows.len(),
+            2,
+            "another application's window is not Shell-owned"
+        );
+        let (_, frontmost) = attested_topmost_proof(&windows, 40, Some(4242)).unwrap();
+        assert!(!frontmost);
+    }
+
+    #[test]
+    fn the_shell_owned_exclusion_keeps_ownerless_windows_in_the_proof() {
+        // H-090 keeps toplevels whose owner Mutter cannot resolve (pid -1
+        // parses to pid None) in the stacking comparison. H-093's
+        // Shell-owned exclusion must not swallow them: only exact pid
+        // equality with the attested Shell owner pid excludes a toplevel.
+        const SHELL_PID: u32 = 5112;
+        let raw = r#"[
+            {"id":40,"pid":4242,"title":"Target","x":10,"y":10,"w":640,"h":480,"visible":true,"minimized":false,"stacking":6},
+            {"id":116,"pid":5112,"title":"","x":0,"y":0,"w":8,"h":8,"visible":true,"minimized":false,"stacking":7},
+            {"id":41,"pid":-1,"title":"Ownerless","x":0,"y":0,"w":800,"h":600,"visible":true,"minimized":false,"stacking":8}
+        ]"#;
+        let mut windows = parse_shell_windows(raw, None).expect("valid helper response");
+        windows.retain(|window| !is_shell_owned_toplevel(window.info.pid, Some(SHELL_PID)));
+        assert_eq!(
+            windows.len(),
+            2,
+            "only the Shell's own toplevel is excluded; the ownerless window stays"
+        );
+        let (_, frontmost) = attested_topmost_proof(&windows, 40, Some(4242)).unwrap();
+        assert!(
+            !frontmost,
+            "an ownerless window stacked above the target still defeats the proof"
+        );
+    }
+
+    #[test]
+    fn shell_owner_selection_also_reports_the_attested_shell_pid() {
+        // The exclusion key (H-093) is the attested owner's pid, and it
+        // comes from the same attested connection identity the proof
+        // already trusts: the fake bus maps :1.97 to (5112, 1000).
+        let bus = FakeShellBus::genuine();
+        assert_eq!(
+            select_shell_owner_with_pid(&bus, None),
+            Some((":1.97".to_owned(), 5112))
+        );
+        // A minimum version still gates the owner and still reports the pid.
+        assert_eq!(
+            select_shell_owner_with_pid(&bus, Some(SEMANTIC_CURSOR_API_VERSION)),
+            Some((":1.97".to_owned(), 5112))
+        );
+    }
+
+    #[test]
     fn the_frontmost_proof_binds_the_target_to_its_requested_process() {
         // A window id that exists but belongs to another process is not an
         // authoritative match, even when it is the topmost window.
@@ -1338,7 +1518,7 @@ mod tests {
         );
         assert_eq!(
             attest_shell_owner(&bus, true),
-            Some((":1.97".to_owned(), Some(8)))
+            Some((":1.97".to_owned(), Some(8), 5112))
         );
     }
 
@@ -1412,7 +1592,7 @@ mod tests {
         );
         assert_eq!(
             attest_shell_owner(&silent_api, true),
-            Some((":1.97".to_owned(), None))
+            Some((":1.97".to_owned(), None, 5112))
         );
     }
 
