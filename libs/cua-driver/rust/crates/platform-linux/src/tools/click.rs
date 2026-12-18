@@ -314,6 +314,23 @@ fn element_click_prefers_ax(
     !has_modifiers && (!hyprland_foreground || (button == 1 && count == 1))
 }
 
+/// H-094: the status block for a dispatched AT-SPI action.
+///
+/// `delivery` states the input was dispatched; `effect` stays honest about
+/// what the driver could verify — an unverifiable effect is *not* a delivery
+/// failure, and a caller must not re-dispatch on it. `path`, `verified` and
+/// `effect` keep their existing shapes for current consumers; `delivery`
+/// and `elapsed_ms` are additive.
+fn atspi_dispatch_status(path: &str, suspected_noop: bool, elapsed_ms: u128) -> Value {
+    json!({
+        "path": path,
+        "verified": false,
+        "effect": if suspected_noop { "suspected_noop" } else { "unverifiable" },
+        "delivery": "success",
+        "elapsed_ms": elapsed_ms,
+    })
+}
+
 /// The token click's AT-SPI action did not finish within [`ELEMENT_AX_BUDGET`].
 /// It may still land, so the result carries no escalation: `run_steps` must
 /// not send it again before the caller has looked.
@@ -420,6 +437,33 @@ fn atspi_input_that_may_have_landed_is_reported_without_a_retry_hint() {
             serde_json::to_value(record.public_result().unwrap()).unwrap()
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dispatched_atspi_action_reports_delivery_separately_from_effect() {
+    // H-094: the input went out — `delivery` says so in as many words —
+    // while `effect` stays honest about what the driver could verify. An
+    // unverifiable effect is not a failure and must not be re-dispatched.
+    let status = atspi_dispatch_status("ax", false, 412);
+    assert_eq!(status["delivery"], json!("success"));
+    assert_eq!(status["effect"], json!("unverifiable"));
+    assert_eq!(status["verified"], json!(false));
+    assert_eq!(status["elapsed_ms"], json!(412));
+    // Back-compat: the legacy fields keep their existing shapes.
+    assert_eq!(status["path"], json!("ax"));
+}
+
+#[cfg(test)]
+#[test]
+fn dispatched_atspi_action_keeps_suspected_noop_effect() {
+    // A dispatched action the application reports as a no-op keeps its
+    // existing effect value; delivery still reports the input went out.
+    let status = atspi_dispatch_status("wayland_atspi", true, 7);
+    assert_eq!(status["effect"], json!("suspected_noop"));
+    assert_eq!(status["delivery"], json!("success"));
+    assert_eq!(status["path"], json!("wayland_atspi"));
+    assert_eq!(status["verified"], json!(false));
 }
 
 #[cfg(test)]
@@ -1004,6 +1048,10 @@ impl Tool for ClickTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        // H-094: wall time of the whole action, reported as `elapsed_ms` on
+        // the element-click results so a caller can tell a slow but delivered
+        // click from a stuck one without turning on extra diagnostics.
+        let action_started = std::time::Instant::now();
         let cursor_id = resolve_cursor_key(&args);
         let modifiers: Vec<String> = args.str_array("modifier");
 
@@ -1175,6 +1223,11 @@ impl Tool for ClickTool {
         // so a token-only call (no integer arg) still takes the element path.
         let capture_id_arg = args.opt_str("capture_id");
         let window_id_arg = args.opt_u64("window_id");
+        // H-094: element resolution — snapshot lookup plus the window-
+        // membership proof — is the stage that used to burn the full resolve
+        // budget on GNOME Wayland. The stage line reports what it costs now;
+        // it is opt-in (CUA_DRIVER_TIMING) and costs nothing by default.
+        let resolve_started = std::time::Instant::now();
         let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
             Ok(r) => r,
             Err(e) => return e,
@@ -1183,6 +1236,7 @@ impl Tool for ClickTool {
             Ok(token) => token,
             Err(refusal) => return refusal,
         };
+        crate::timing::log_stage("element_resolution", resolve_started.elapsed());
         if let Some(refusal) = refuse_if_disabled(pid, &resolved, "click").await {
             return refusal;
         }
@@ -1345,6 +1399,10 @@ impl Tool for ClickTool {
             {
                 let observed_for_ax = observed.clone();
                 let guard_pid = (!delivery.is_foreground()).then_some(pid);
+                // H-094: the AT-SPI action dispatch is timed as its own
+                // stage; with the proof climb in front of it this is the only
+                // place the element path can still spend seconds.
+                let dispatch_started = std::time::Instant::now();
                 let ax_result = match tokio::time::timeout(
                     ELEMENT_AX_BUDGET,
                     tokio::task::spawn_blocking(move || {
@@ -1365,12 +1423,18 @@ impl Tool for ClickTool {
                     Ok(joined) => joined,
                     Err(_elapsed) => return element_ax_timeout(idx),
                 };
+                crate::timing::log_stage("input_dispatch", dispatch_started.elapsed());
                 if let Ok(Ok(((_action, suspected_noop, unacknowledged), guard))) = ax_result {
-                    let mut structured = json!({
-                        "path": "ax",
-                        "verified": false,
-                        "effect": if suspected_noop { "suspected_noop" } else { "unverifiable" },
-                    });
+                    // H-094: delivery and effect are reported separately. The
+                    // input WAS dispatched — `delivery: "success"` says so —
+                    // while `effect` stays honest about what the driver could
+                    // verify. A caller must not read an unverifiable effect as
+                    // a delivery failure and re-dispatch the click.
+                    let mut structured = atspi_dispatch_status(
+                        "ax",
+                        suspected_noop,
+                        action_started.elapsed().as_millis(),
+                    );
                     if suspected_noop {
                         structured["escalation"] = non_ax_escalation();
                     } else if unacknowledged {
@@ -1783,10 +1847,15 @@ impl Tool for ClickTool {
                 .await;
                 match &semantic {
                     Ok(Ok(Some(_))) => {
+                        // H-094: same delivery/effect split as the element
+                        // path — the input was dispatched; the effect is what
+                        // the driver could not verify.
                         return ToolResult::text("Dispatched AT-SPI click.").with_structured(
-                            json!({
-                                "path": "wayland_atspi", "verified": false, "effect": "unverifiable"
-                            }),
+                            atspi_dispatch_status(
+                                "wayland_atspi",
+                                false,
+                                action_started.elapsed().as_millis(),
+                            ),
                         );
                     }
                     // Sent and failed: an isolated pointer click would click twice.

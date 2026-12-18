@@ -26,6 +26,9 @@ use cua_driver_core::tool::ToolRegistry;
 pub mod health_report;
 pub mod overlay;
 pub mod overlay_capture;
+/// Opt-in per-action stage diagnostics (H-094); inert unless
+/// `CUA_DRIVER_TIMING` is set.
+pub mod timing;
 pub mod tools;
 
 #[cfg(target_os = "linux")]

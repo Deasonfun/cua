@@ -1039,3 +1039,23 @@ fn a_refused_step_line_names_the_structured_reason() {
     assert_eq!(super::refusal_reason_note(Some(&json!({"code": "x"}))), "");
     assert_eq!(super::refusal_reason_note(None), "");
 }
+
+#[test]
+fn an_unverifiable_effect_is_never_treated_as_undelivered() {
+    // H-094: a dispatched action whose effect could not be verified must not
+    // look undelivered, or the batch layer would retry or re-escalate an
+    // input that already went out — the duplicate Submit-click failure mode.
+    let delivered_unverifiable = json!({
+        "effect": "unverifiable",
+        "delivery": "success",
+    });
+    assert!(!super::nothing_was_delivered(&delivered_unverifiable));
+    // The legacy shape (no delivery record) is also not a refusal.
+    let legacy = json!({ "effect": "unverifiable" });
+    assert!(!super::nothing_was_delivered(&legacy));
+    // A genuine refusal with no delivery record still is undelivered.
+    let refused = json!({ "effect": "refused" });
+    assert!(super::nothing_was_delivered(&refused));
+    // A result with no effect field at all (a refusal without one).
+    assert!(super::nothing_was_delivered(&json!({})));
+}

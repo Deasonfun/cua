@@ -783,6 +783,13 @@ pub struct ActionResult {
     )]
     #[schemars(schema_with = "object_schema")]
     pub fast_path: Option<String>,
+    /// Wall-clock milliseconds from action dispatch to reported result.
+    /// Present only when the producing platform path measured the action
+    /// (for example the Linux AT-SPI click path); absent otherwise, so
+    /// default results are unchanged (H-094).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub elapsed_ms: Option<u64>,
 }
 
 /// A call an agent can make next: `{tool, arguments}`.
@@ -990,6 +997,7 @@ mod tests {
             next_call: None,
             fast_path: None,
             committed: None,
+            elapsed_ms: None,
         }
     }
 
@@ -1013,6 +1021,25 @@ mod tests {
                 result
             );
         }
+    }
+
+    /// H-094: the per-action timing is an additive optional field. When a
+    /// producer measured the action it round-trips through JSON; when absent
+    /// it is omitted entirely, so existing consumers see unchanged output.
+    #[test]
+    fn elapsed_ms_round_trips_and_defaults_to_absent() {
+        let mut result = confirmed_result();
+        assert!(serde_json::to_value(&result).unwrap()["elapsed_ms"].is_null());
+        result.elapsed_ms = Some(412);
+        let payload = serde_json::to_value(&result).unwrap();
+        assert_eq!(payload["elapsed_ms"], serde_json::json!(412));
+        assert_eq!(
+            serde_json::from_value::<ActionResult>(payload).unwrap(),
+            result
+        );
+        result.elapsed_ms = None;
+        let payload = serde_json::to_value(&result).unwrap();
+        assert!(payload.get("elapsed_ms").is_none());
     }
 
     #[test]
@@ -1070,6 +1097,7 @@ mod tests {
                 "committed",
                 "delivery",
                 "effect",
+                "elapsed_ms",
                 "error",
                 "escalation",
                 "evidence",

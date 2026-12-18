@@ -270,6 +270,10 @@ pub struct ActionExecutionRecord {
     pub evidence: Vec<ActionEvidence>,
     pub escalation: Option<ActionEscalation>,
     pub delivered_count: Option<u32>,
+    /// Wall-clock milliseconds from action dispatch to reported result, as
+    /// recorded by the producing platform path. Absent when the platform did
+    /// not measure the action.
+    pub elapsed_ms: Option<u64>,
     pub detail: Option<String>,
     pub refusal: Option<ActionRefusal>,
     /// Value-setting actions only: what was observed of the app's own
@@ -293,6 +297,7 @@ impl ActionExecutionRecord {
             evidence: Vec::new(),
             escalation: None,
             delivered_count: None,
+            elapsed_ms: None,
             detail: None,
             refusal: None,
             committed: None,
@@ -353,6 +358,7 @@ impl ActionExecutionRecord {
             }),
             evidence: projected_evidence(&self.evidence),
             escalation: self.escalation.clone(),
+            elapsed_ms: self.elapsed_ms,
         })
     }
 
@@ -482,6 +488,7 @@ impl ActionExecutionRecord {
             next_call: None,
             fast_path: None,
             committed: self.committed,
+            elapsed_ms: self.elapsed_ms,
         })
     }
 
@@ -528,6 +535,12 @@ impl ActionExecutionRecord {
             .get("committed")
             .and_then(serde_json::Value::as_str)
             .and_then(cua_driver_contract::ActionCommit::from_wire);
+        // Producers that measured the action (for example the Linux AT-SPI
+        // click path) report their wall-clock cost; the record carries it so
+        // the public contract can publish it (H-094).
+        record.elapsed_ms = structured
+            .get("elapsed_ms")
+            .and_then(serde_json::Value::as_u64);
 
         if legacy_has_publishable_readback(tool_name, structured) {
             record.evidence.push(ActionEvidence {
@@ -1182,6 +1195,7 @@ pub struct ActionOutcomeProjection {
     pub delivery: Option<ActionDeliveryProjection>,
     pub evidence: Option<Vec<ActionEvidenceProjection>>,
     pub escalation: Option<ActionEscalation>,
+    pub elapsed_ms: Option<u64>,
 }
 
 /// Published delivery accounting; the original request is intentionally absent.
@@ -1633,6 +1647,40 @@ mod tests {
         .expect("a move_cursor refusal normalizes");
         assert_eq!(record.effect, ActionEffect::Refused);
         assert_eq!(record.transport, ActionTransport::AgentCursorOverlay);
+    }
+
+    /// An AT-SPI click reports its wall-clock cost in the structured payload
+    /// (H-094); the record carries it through the closed public contract so
+    /// callers can see how long the action took without parsing logs. A
+    /// payload without timing stays absent, keeping default output unchanged.
+    #[test]
+    fn legacy_click_timing_survives_into_the_public_result() {
+        let args = serde_json::json!({"pid": 42, "window_id": 7});
+        let structured = serde_json::json!({
+            "path": "ax",
+            "effect": "unverifiable",
+            "delivery": "success",
+            "verified": false,
+            "elapsed_ms": 412,
+        });
+        let record = ActionExecutionRecord::from_legacy("click", &args, &structured)
+            .expect("an AT-SPI click normalizes");
+        assert_eq!(record.elapsed_ms, Some(412));
+        let result = record.public_result().expect("the public result builds");
+        assert_eq!(result.elapsed_ms, Some(412));
+        let payload = serde_json::to_value(&result).unwrap();
+        assert_eq!(payload["elapsed_ms"], serde_json::json!(412));
+        // The effect stays separate from delivery: an unverifiable effect
+        // never turns into a failure, and the timing never implies refusal.
+        assert_eq!(payload["effect"], serde_json::json!("unverifiable"));
+
+        let untimed = serde_json::json!({"path": "ax", "effect": "unverifiable"});
+        let plain = ActionExecutionRecord::from_legacy("click", &args, &untimed)
+            .expect("an AT-SPI click normalizes");
+        assert_eq!(plain.elapsed_ms, None);
+        let plain_payload =
+            serde_json::to_value(plain.public_result().expect("the public result builds")).unwrap();
+        assert!(plain_payload.get("elapsed_ms").is_none());
     }
 
     /// Browser input producers build their own records, refusals included,

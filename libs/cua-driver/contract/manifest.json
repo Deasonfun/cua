@@ -171,6 +171,13 @@
             ],
             "type": "string"
           },
+          "elapsed_ms": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "error": {
             "additionalProperties": false,
             "properties": {
@@ -633,6 +640,13 @@
               "refused"
             ],
             "type": "string"
+          },
+          "elapsed_ms": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "error": {
             "additionalProperties": false,
@@ -2129,6 +2143,13 @@
             ],
             "type": "string"
           },
+          "elapsed_ms": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "error": {
             "additionalProperties": false,
             "properties": {
@@ -2394,6 +2415,13 @@
               "refused"
             ],
             "type": "string"
+          },
+          "elapsed_ms": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "error": {
             "additionalProperties": false,
@@ -3052,6 +3080,13 @@
               "refused"
             ],
             "type": "string"
+          },
+          "elapsed_ms": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "error": {
             "additionalProperties": false,
@@ -3818,6 +3853,13 @@
             ],
             "type": "string"
           },
+          "elapsed_ms": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "error": {
             "additionalProperties": false,
             "properties": {
@@ -4123,6 +4165,13 @@
               "refused"
             ],
             "type": "string"
+          },
+          "elapsed_ms": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "error": {
             "additionalProperties": false,
@@ -4859,6 +4908,13 @@
             ],
             "type": "string"
           },
+          "elapsed_ms": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "error": {
             "additionalProperties": false,
             "properties": {
@@ -5524,6 +5580,13 @@
               "refused"
             ],
             "type": "string"
+          },
+          "elapsed_ms": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "error": {
             "additionalProperties": false,
