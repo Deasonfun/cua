@@ -270,6 +270,10 @@ pub struct ActionExecutionRecord {
     pub evidence: Vec<ActionEvidence>,
     pub escalation: Option<ActionEscalation>,
     pub delivered_count: Option<u32>,
+    /// Whether the input was dispatched, as acknowledged by the producing
+    /// platform path (the legacy `delivery: "success"` key). `None` is
+    /// absence of evidence, never a failure (H-094 review).
+    pub dispatched: Option<bool>,
     /// Wall-clock milliseconds from action dispatch to reported result, as
     /// recorded by the producing platform path. Absent when the platform did
     /// not measure the action.
@@ -297,6 +301,7 @@ impl ActionExecutionRecord {
             evidence: Vec::new(),
             escalation: None,
             delivered_count: None,
+            dispatched: None,
             elapsed_ms: None,
             detail: None,
             refusal: None,
@@ -355,6 +360,7 @@ impl ActionExecutionRecord {
             delivery: self.actual_delivery.map(|actual| ActionDeliveryProjection {
                 actual,
                 delivered_count: self.delivered_count,
+                dispatched: self.dispatched,
             }),
             evidence: projected_evidence(&self.evidence),
             escalation: self.escalation.clone(),
@@ -402,6 +408,7 @@ impl ActionExecutionRecord {
                         ActualDelivery::Unknown => cua_driver_contract::ActionDeliveryMode::Unknown,
                     },
                     delivered_count: delivery.delivered_count,
+                    dispatched: delivery.dispatched,
                 }),
             evidence: projection.evidence.map(|evidence| {
                 evidence
@@ -541,6 +548,18 @@ impl ActionExecutionRecord {
         record.elapsed_ms = structured
             .get("elapsed_ms")
             .and_then(serde_json::Value::as_u64);
+        // The platform click path acknowledges dispatch with a legacy
+        // `delivery: "success"` key; the record carries it so the public
+        // contract can publish whether the input was dispatched (H-094
+        // review: the projection previously dropped it). Any other value is
+        // not evidence, so it stays absent.
+        record.dispatched = match structured
+            .get("delivery")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("success") => Some(true),
+            _ => None,
+        };
 
         if legacy_has_publishable_readback(tool_name, structured) {
             record.evidence.push(ActionEvidence {
@@ -628,6 +647,7 @@ impl ActionExecutionRecord {
             "requested_delivery": requested_delivery_name(self.requested_delivery),
             "actual_delivery": self.actual_delivery.map(actual_delivery_name),
             "delivered_count": self.delivered_count,
+            "dispatched": self.dispatched,
             "attempts": self.attempts.iter().map(|attempt| serde_json::json!({
                 "transport": transport_name(attempt.transport),
                 "delivery": actual_delivery_name(attempt.delivery),
@@ -1168,6 +1188,11 @@ impl ActionExecutionRecordBuilder {
         self
     }
 
+    pub fn dispatched(mut self, dispatched: bool) -> Self {
+        self.0.dispatched = Some(dispatched);
+        self
+    }
+
     pub fn refusal(mut self, code: impl Into<String>, hint: Option<String>) -> Self {
         self.0.refusal = Some(ActionRefusal {
             code: code.into(),
@@ -1203,6 +1228,11 @@ pub struct ActionOutcomeProjection {
 pub struct ActionDeliveryProjection {
     pub actual: ActualDelivery,
     pub delivered_count: Option<u32>,
+    /// Whether the input was dispatched, as acknowledged by the producing
+    /// platform path (H-094 review: the legacy `delivery: "success"` key was
+    /// previously dropped by the projection). `None` is absence of evidence,
+    /// never a failure.
+    pub dispatched: Option<bool>,
 }
 
 /// Evidence families that may appear in the stable projection.
@@ -1408,6 +1438,7 @@ mod tests {
             Some(ActionDeliveryProjection {
                 actual: ActualDelivery::Foreground,
                 delivered_count: Some(1),
+                dispatched: None,
             })
         );
         assert!(projection.evidence.is_some());
@@ -1681,6 +1712,51 @@ mod tests {
         let plain_payload =
             serde_json::to_value(plain.public_result().expect("the public result builds")).unwrap();
         assert!(plain_payload.get("elapsed_ms").is_none());
+    }
+
+    /// H-094 review (delivery projection): the legacy `delivery: "success"`
+    /// key is dispatch evidence and must survive into the public contract,
+    /// while an absent or non-success value must stay absent — `None` is
+    /// absence of evidence and must never be read as failure.
+    #[test]
+    fn legacy_delivery_success_survives_into_the_public_result() {
+        let args = serde_json::json!({"pid": 42, "window_id": 7});
+        let delivered = serde_json::json!({
+            "path": "ax",
+            "effect": "unverifiable",
+            "delivery": "success",
+        });
+        let record = ActionExecutionRecord::from_legacy("click", &args, &delivered)
+            .expect("an AT-SPI click normalizes");
+        assert_eq!(record.dispatched, Some(true));
+        let payload =
+            serde_json::to_value(record.public_result().expect("the public result builds"))
+                .unwrap();
+        assert_eq!(payload["delivery"]["dispatched"], serde_json::json!(true));
+        // The unverifiable effect is still not a failure.
+        assert_eq!(payload["effect"], serde_json::json!("unverifiable"));
+
+        // No delivery key: absence of evidence stays absent, never false.
+        let no_delivery = serde_json::json!({"path": "ax", "effect": "unverifiable"});
+        let plain = ActionExecutionRecord::from_legacy("click", &args, &no_delivery)
+            .expect("an AT-SPI click normalizes");
+        assert_eq!(plain.dispatched, None);
+        let plain_payload =
+            serde_json::to_value(plain.public_result().expect("the public result builds")).unwrap();
+        assert!(plain_payload["delivery"]["dispatched"].is_null());
+
+        // A non-success delivery value is not dispatch evidence.
+        let failed = serde_json::json!({
+            "path": "ax",
+            "effect": "unverifiable",
+            "delivery": "failed",
+        });
+        let other = ActionExecutionRecord::from_legacy("click", &args, &failed)
+            .expect("an AT-SPI click normalizes");
+        assert_eq!(other.dispatched, None);
+        let other_payload =
+            serde_json::to_value(other.public_result().expect("the public result builds")).unwrap();
+        assert!(other_payload["delivery"]["dispatched"].is_null());
     }
 
     /// Browser input producers build their own records, refusals included,

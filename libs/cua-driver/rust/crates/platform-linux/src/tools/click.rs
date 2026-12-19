@@ -333,8 +333,10 @@ fn atspi_dispatch_status(path: &str, suspected_noop: bool, elapsed_ms: u128) -> 
 
 /// The token click's AT-SPI action did not finish within [`ELEMENT_AX_BUDGET`].
 /// It may still land, so the result carries no escalation: `run_steps` must
-/// not send it again before the caller has looked.
-fn element_ax_timeout(idx: usize) -> ToolResult {
+/// not send it again before the caller has looked. `elapsed_ms` is the whole
+/// invocation's measured cost (H-094 review: the dispatch actually happened
+/// and ran out the budget, so the error reports the time it consumed).
+fn element_ax_timeout(idx: usize, elapsed_ms: u128) -> ToolResult {
     ToolResult::error(format!(
         "click: the AT-SPI action for element [{idx}] did not complete within \
          {ELEMENT_AX_BUDGET:?}; its effect is unknown. Take a screenshot; only if the \
@@ -343,7 +345,17 @@ fn element_ax_timeout(idx: usize) -> ToolResult {
     .with_structured(json!({
         "code": "ax_timeout",
         "effect": "unknown",
+        "elapsed_ms": elapsed_ms,
     }))
+}
+
+/// H-094: attach the opt-in stage report (`CUA_DRIVER_TIMING`) to a
+/// structured payload. Additive: nothing is written unless the environment
+/// gate is set, so normal agent context is unchanged.
+fn attach_timing_report(structured: &mut Value, timings: &crate::timing::ActionTimings) {
+    if let Some(timing) = timings.json() {
+        structured["timing"] = timing;
+    }
 }
 
 fn foreground_ax_click_unknown(pid: u32, idx: usize) -> ToolResult {
@@ -402,7 +414,7 @@ fn atspi_input_that_may_have_landed_is_reported_without_a_retry_hint() {
             menu_command_outcome_unknown(DeliveryMode::BackgroundPreferred, &sent),
             "accessibility",
         ),
-        (element_ax_timeout(3), ""),
+        (element_ax_timeout(3, 6000), ""),
     ] {
         assert_eq!(result.is_error, Some(true));
         let wire = serde_json::to_value(&result).unwrap();
@@ -1049,9 +1061,14 @@ impl Tool for ClickTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         // H-094: wall time of the whole action, reported as `elapsed_ms` on
-        // the element-click results so a caller can tell a slow but delivered
-        // click from a stuck one without turning on extra diagnostics.
-        let action_started = std::time::Instant::now();
+        // the dispatched results so a caller can tell a slow but delivered
+        // click from a stuck one without turning on extra diagnostics. The
+        // timer starts at tool entry (argument validation, target resolution,
+        // dispatch, result construction) — the whole invocation, matching the
+        // documented `elapsed_ms` semantics (review Q4). `timings` also
+        // records the per-stage breakdown, reported only under the opt-in
+        // `CUA_DRIVER_TIMING` gate so normal agent context is unchanged.
+        let mut timings = crate::timing::ActionTimings::start("click");
         let cursor_id = resolve_cursor_key(&args);
         let modifiers: Vec<String> = args.str_array("modifier");
 
@@ -1182,12 +1199,23 @@ impl Tool for ClickTool {
             return match r {
                 // Screen-absolute click — never driver-verifiable (no
                 // read-back); the caller confirms via screenshot.
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Sent screen-absolute click at ({sx},{sy}) (desktop scope)."
-                ))
-                .with_structured(
-                    json!({ "path": if crate::wayland::is_wayland() { "wayland_desktop" } else { "xtest_desktop" }, "verified": false, "effect": "unverifiable" }),
-                ),
+                Ok(Ok(())) => {
+                    let mut structured = json!({
+                        "path": if crate::wayland::is_wayland() { "wayland_desktop" } else { "xtest_desktop" },
+                        "verified": false,
+                        "effect": "unverifiable",
+                        // H-094: the desktop-scope input was dispatched; report
+                        // delivery and the invocation's cost additively.
+                        "delivery": "success",
+                        "elapsed_ms": timings.elapsed_ms(),
+                    });
+                    timings.stage("pointer_dispatch");
+                    attach_timing_report(&mut structured, &timings);
+                    ToolResult::text(format!(
+                        "✅ Sent screen-absolute click at ({sx},{sy}) (desktop scope)."
+                    ))
+                    .with_structured(structured)
+                }
                 Ok(Err(e)) if crate::input::foreground::error_code(&e).is_some() => {
                     input_error_result(e)
                 }
@@ -1225,18 +1253,28 @@ impl Tool for ClickTool {
         let window_id_arg = args.opt_u64("window_id");
         // H-094: element resolution — snapshot lookup plus the window-
         // membership proof — is the stage that used to burn the full resolve
-        // budget on GNOME Wayland. The stage line reports what it costs now;
-        // it is opt-in (CUA_DRIVER_TIMING) and costs nothing by default.
-        let resolve_started = std::time::Instant::now();
+        // budget on GNOME Wayland. H-094 review: the old single
+        // `element_resolution` bracket overlapped the window proof's own
+        // stage lines; the snapshot lookup and the membership proof are now
+        // two disjoint stages (the proof's internal `window_proof_fast` /
+        // `window_proof_walk` lines are logged inside the AT-SPI backend).
+        // Both stage lines are opt-in (CUA_DRIVER_TIMING) and cost nothing by
+        // default.
         let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
             Ok(r) => r,
             Err(e) => return e,
         };
+        timings.stage("snapshot_lookup");
         let token = match prove_token_element(pid, &resolved, "click").await {
             Ok(token) => token,
-            Err(refusal) => return refusal,
+            Err(refusal) => {
+                // The proof ran and refused; record the stage on the refusal
+                // path too so a stale-token refusal is still measurable.
+                timings.stage("window_proof");
+                return refusal;
+            }
         };
-        crate::timing::log_stage("element_resolution", resolve_started.elapsed());
+        timings.stage("window_proof");
         if let Some(refusal) = refuse_if_disabled(pid, &resolved, "click").await {
             return refusal;
         }
@@ -1298,6 +1336,11 @@ impl Tool for ClickTool {
                 Ok(Err(error)) => Err(anyhow::anyhow!("task error: {error}")),
                 Err(_elapsed) => Err(anyhow::anyhow!("element placement timed out")),
             };
+            // H-094: this stage covers the element bounds walk and the window
+            // xid targeting (`list_windows`) together — both run inside the
+            // one bounded spawn_blocking above. Staged on every outcome so a
+            // placement timeout is still measurable.
+            timings.stage("bounds_placement");
             let placement = match element_click_placement(placement, xid_hint) {
                 Ok(placement) => placement,
                 Err(refusal) => return refusal,
@@ -1400,9 +1443,9 @@ impl Tool for ClickTool {
                 let observed_for_ax = observed.clone();
                 let guard_pid = (!delivery.is_foreground()).then_some(pid);
                 // H-094: the AT-SPI action dispatch is timed as its own
-                // stage; with the proof climb in front of it this is the only
-                // place the element path can still spend seconds.
-                let dispatch_started = std::time::Instant::now();
+                // stage (`input_dispatch`); with the proof climb in front of
+                // it this is the only place the element path can still spend
+                // seconds.
                 let ax_result = match tokio::time::timeout(
                     ELEMENT_AX_BUDGET,
                     tokio::task::spawn_blocking(move || {
@@ -1421,20 +1464,23 @@ impl Tool for ClickTool {
                 .await
                 {
                     Ok(joined) => joined,
-                    Err(_elapsed) => return element_ax_timeout(idx),
+                    Err(_elapsed) => {
+                        // H-094: stage the dispatch on the timeout path too —
+                        // the budget ran out during dispatch, and the result
+                        // reports the measured cost.
+                        timings.stage("input_dispatch");
+                        return element_ax_timeout(idx, timings.elapsed_ms());
+                    }
                 };
-                crate::timing::log_stage("input_dispatch", dispatch_started.elapsed());
+                timings.stage("input_dispatch");
                 if let Ok(Ok(((_action, suspected_noop, unacknowledged), guard))) = ax_result {
                     // H-094: delivery and effect are reported separately. The
                     // input WAS dispatched — `delivery: "success"` says so —
                     // while `effect` stays honest about what the driver could
                     // verify. A caller must not read an unverifiable effect as
                     // a delivery failure and re-dispatch the click.
-                    let mut structured = atspi_dispatch_status(
-                        "ax",
-                        suspected_noop,
-                        action_started.elapsed().as_millis(),
-                    );
+                    let mut structured =
+                        atspi_dispatch_status("ax", suspected_noop, timings.elapsed_ms());
                     if suspected_noop {
                         structured["escalation"] = non_ax_escalation();
                     } else if unacknowledged {
@@ -1443,6 +1489,7 @@ impl Tool for ClickTool {
                              AT-SPI timeout; its effect is unknown"
                         );
                     }
+                    attach_timing_report(&mut structured, &timings);
                     return attach_focus_guard(
                         ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
                             .with_structured(structured),
@@ -1547,8 +1594,20 @@ impl Tool for ClickTool {
                         Ok(dispatch) => dispatch,
                         Err(refusal) => return refusal,
                     };
+                timings.stage("isolated_dispatch");
                 return match dispatch.await {
-                    Ok(result) => isolated_hyprland_result(result),
+                    Ok(result) => {
+                        let mut outcome = isolated_hyprland_result(result);
+                        // H-094: the isolated route dispatched the click;
+                        // report the invocation's cost and the dispatch
+                        // acknowledgement on the canonical record so the
+                        // public result carries delivery and elapsed_ms.
+                        if let Some(record) = outcome.action_record.as_mut() {
+                            record.elapsed_ms = Some(timings.elapsed_ms() as u64);
+                            record.dispatched = Some(true);
+                        }
+                        outcome
+                    }
                     Err(error) => isolated_hyprland_task_error(error, false),
                 };
             }
@@ -1640,6 +1699,7 @@ impl Tool for ClickTool {
                 },
             )
             .await;
+            timings.stage("pointer_dispatch");
             let mode_label = if delivery.is_foreground() {
                 "foreground"
             } else {
@@ -1650,12 +1710,18 @@ impl Tool for ClickTool {
                 // around the element, focus untouched); the other routes stay
                 // unverifiable and the caller confirms via screenshot.
                 Ok(Ok(route)) => {
+                    // H-094: a real pointer click was dispatched; report
+                    // delivery and the invocation's cost additively.
+                    let mut structured = route.structured(mode_label);
+                    structured["delivery"] = json!("success");
+                    structured["elapsed_ms"] = json!(timings.elapsed_ms());
+                    attach_timing_report(&mut structured, &timings);
                     attach_focused_cell(
                         ToolResult::text(format!(
                             "Clicked element [{idx}] (pid {pid}) with a real pointer click {}",
                             route.text_suffix(mode_label)
                         ))
-                        .with_structured(route.structured(mode_label)),
+                        .with_structured(structured),
                         pid,
                     )
                     .await
@@ -1850,13 +1916,11 @@ impl Tool for ClickTool {
                         // H-094: same delivery/effect split as the element
                         // path — the input was dispatched; the effect is what
                         // the driver could not verify.
-                        return ToolResult::text("Dispatched AT-SPI click.").with_structured(
-                            atspi_dispatch_status(
-                                "wayland_atspi",
-                                false,
-                                action_started.elapsed().as_millis(),
-                            ),
-                        );
+                        let mut structured =
+                            atspi_dispatch_status("wayland_atspi", false, timings.elapsed_ms());
+                        attach_timing_report(&mut structured, &timings);
+                        return ToolResult::text("Dispatched AT-SPI click.")
+                            .with_structured(structured);
                     }
                     // Sent and failed: an isolated pointer click would click twice.
                     Ok(Err(error)) if crate::atspi::input_may_have_landed(error) => {
@@ -2042,6 +2106,7 @@ impl Tool for ClickTool {
             }
         })
         .await;
+        timings.stage("pointer_dispatch");
         let mode_label = if delivery.is_foreground() {
             "foreground"
         } else {
@@ -2116,6 +2181,11 @@ impl Tool for ClickTool {
                         "delivery_mode": mode_label,
                     }),
                 };
+                // H-094: the pixel/coordinate input was dispatched; report
+                // delivery and the invocation's cost additively.
+                structured["delivery"] = json!("success");
+                structured["elapsed_ms"] = json!(timings.elapsed_ms());
+                attach_timing_report(&mut structured, &timings);
                 if let Some(report) = &report {
                     apply_foreground_report(&mut structured, report);
                 }

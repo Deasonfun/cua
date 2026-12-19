@@ -848,21 +848,70 @@ class _UniffiFfiConverterOptionalUInt32(_UniffiConverterRustBuffer):
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
+class _UniffiFfiConverterBoolean:
+    @classmethod
+    def check_lower(cls, value):
+        return not not value
+
+    @classmethod
+    def lower(cls, value):
+        return 1 if value else 0
+
+    @staticmethod
+    def lift(value):
+        return value != 0
+
+    @classmethod
+    def read(cls, buf):
+        return cls.lift(buf.read_u8())
+
+    @classmethod
+    def write(cls, value, buf):
+        buf.write_u8(value)
+
+class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterBoolean.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterBoolean.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterBoolean.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 @dataclass
 class ActionDelivery:
-    def __init__(self, *, mode:ActionDeliveryMode, delivered_count:typing.Optional[int]):
+    def __init__(self, *, mode:ActionDeliveryMode, delivered_count:typing.Optional[int], dispatched:typing.Optional[bool]):
         self.mode = mode
         self.delivered_count = delivered_count
+        self.dispatched = dispatched
 
 
 
 
     def __str__(self):
-        return "ActionDelivery(mode={}, delivered_count={})".format(self.mode, self.delivered_count)
+        return "ActionDelivery(mode={}, delivered_count={}, dispatched={})".format(self.mode, self.delivered_count, self.dispatched)
     def __eq__(self, other):
         if self.mode != other.mode:
             return False
         if self.delivered_count != other.delivered_count:
+            return False
+        if self.dispatched != other.dispatched:
             return False
         return True
 
@@ -872,17 +921,20 @@ class _UniffiFfiConverterTypeActionDelivery(_UniffiConverterRustBuffer):
         return ActionDelivery(
             mode=_UniffiFfiConverterTypeActionDeliveryMode.read(buf),
             delivered_count=_UniffiFfiConverterOptionalUInt32.read(buf),
+            dispatched=_UniffiFfiConverterOptionalBoolean.read(buf),
         )
 
     @staticmethod
     def check_lower(value):
         _UniffiFfiConverterTypeActionDeliveryMode.check_lower(value.mode)
         _UniffiFfiConverterOptionalUInt32.check_lower(value.delivered_count)
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.dispatched)
 
     @staticmethod
     def write(value, buf):
         _UniffiFfiConverterTypeActionDeliveryMode.write(value.mode, buf)
         _UniffiFfiConverterOptionalUInt32.write(value.delivered_count, buf)
+        _UniffiFfiConverterOptionalBoolean.write(value.dispatched, buf)
 
 class _UniffiFfiConverterString:
     @staticmethod
@@ -1624,9 +1676,47 @@ class _UniffiFfiConverterOptionalTypeActionNextCall(_UniffiConverterRustBuffer):
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
+class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
+    CLASS_NAME = "u64"
+    VALUE_MIN = 0
+    VALUE_MAX = 2**64
+
+    @staticmethod
+    def read(buf):
+        return buf.read_u64()
+
+    @staticmethod
+    def write(value, buf):
+        buf.write_u64(value)
+
+class _UniffiFfiConverterOptionalUInt64(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterUInt64.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterUInt64.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterUInt64.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 @dataclass
 class ActionResult:
-    def __init__(self, *, effect:ActionEffect, route:ActionRoute, delivery:typing.Optional[ActionDelivery], evidence:typing.Optional[typing.List[ActionEvidence]], escalation:typing.Optional[ActionEscalation], summary:typing.Optional[str], error:typing.Optional[ActionError], committed:typing.Optional[ActionCommit] = _DEFAULT, hint:typing.Optional[str], next_call:typing.Optional[ActionNextCall], fast_path:typing.Optional[str]):
+    def __init__(self, *, effect:ActionEffect, route:ActionRoute, delivery:typing.Optional[ActionDelivery], evidence:typing.Optional[typing.List[ActionEvidence]], escalation:typing.Optional[ActionEscalation], summary:typing.Optional[str], error:typing.Optional[ActionError], committed:typing.Optional[ActionCommit] = _DEFAULT, hint:typing.Optional[str], next_call:typing.Optional[ActionNextCall], fast_path:typing.Optional[str], elapsed_ms:typing.Optional[int] = _DEFAULT):
         self.effect = effect
         self.route = route
         self.delivery = delivery
@@ -1641,12 +1731,16 @@ class ActionResult:
         self.hint = hint
         self.next_call = next_call
         self.fast_path = fast_path
+        if elapsed_ms is _DEFAULT:
+            self.elapsed_ms = None
+        else:
+            self.elapsed_ms = elapsed_ms
 
 
 
 
     def __str__(self):
-        return "ActionResult(effect={}, route={}, delivery={}, evidence={}, escalation={}, summary={}, error={}, committed={}, hint={}, next_call={}, fast_path={})".format(self.effect, self.route, self.delivery, self.evidence, self.escalation, self.summary, self.error, self.committed, self.hint, self.next_call, self.fast_path)
+        return "ActionResult(effect={}, route={}, delivery={}, evidence={}, escalation={}, summary={}, error={}, committed={}, hint={}, next_call={}, fast_path={}, elapsed_ms={})".format(self.effect, self.route, self.delivery, self.evidence, self.escalation, self.summary, self.error, self.committed, self.hint, self.next_call, self.fast_path, self.elapsed_ms)
     def __eq__(self, other):
         if self.effect != other.effect:
             return False
@@ -1670,6 +1764,8 @@ class ActionResult:
             return False
         if self.fast_path != other.fast_path:
             return False
+        if self.elapsed_ms != other.elapsed_ms:
+            return False
         return True
 
 class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
@@ -1687,6 +1783,7 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
             hint=_UniffiFfiConverterOptionalString.read(buf),
             next_call=_UniffiFfiConverterOptionalTypeActionNextCall.read(buf),
             fast_path=_UniffiFfiConverterOptionalString.read(buf),
+            elapsed_ms=_UniffiFfiConverterOptionalUInt64.read(buf),
         )
 
     @staticmethod
@@ -1702,6 +1799,7 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.hint)
         _UniffiFfiConverterOptionalTypeActionNextCall.check_lower(value.next_call)
         _UniffiFfiConverterOptionalString.check_lower(value.fast_path)
+        _UniffiFfiConverterOptionalUInt64.check_lower(value.elapsed_ms)
 
     @staticmethod
     def write(value, buf):
@@ -1716,27 +1814,7 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.hint, buf)
         _UniffiFfiConverterOptionalTypeActionNextCall.write(value.next_call, buf)
         _UniffiFfiConverterOptionalString.write(value.fast_path, buf)
-
-class _UniffiFfiConverterBoolean:
-    @classmethod
-    def check_lower(cls, value):
-        return not not value
-
-    @classmethod
-    def lower(cls, value):
-        return 1 if value else 0
-
-    @staticmethod
-    def lift(value):
-        return value != 0
-
-    @classmethod
-    def read(cls, buf):
-        return cls.lift(buf.read_u8())
-
-    @classmethod
-    def write(cls, value, buf):
-        buf.write_u8(value)
+        _UniffiFfiConverterOptionalUInt64.write(value.elapsed_ms, buf)
 
 @dataclass
 class AppInfo:
@@ -1897,19 +1975,6 @@ class _UniffiFfiConverterTypeBoundsExpectation(_UniffiConverterRustBuffer):
         _UniffiFfiConverterFloat64.write(value.width, buf)
         _UniffiFfiConverterFloat64.write(value.height, buf)
         _UniffiFfiConverterOptionalFloat64.write(value.tolerance_px, buf)
-
-class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
-    CLASS_NAME = "u64"
-    VALUE_MIN = 0
-    VALUE_MAX = 2**64
-
-    @staticmethod
-    def read(buf):
-        return buf.read_u64()
-
-    @staticmethod
-    def write(value, buf):
-        buf.write_u64(value)
 
 
 
@@ -2638,31 +2703,6 @@ class _UniffiFfiConverterTypeCursorBadgeOutput(_UniffiConverterRustBuffer):
     @staticmethod
     def write(value, buf):
         _UniffiFfiConverterBoolean.write(value.show_session_label, buf)
-
-class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterBoolean.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterBoolean.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterBoolean.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
 
 @dataclass
 class CursorBadgeSelection:
@@ -3775,31 +3815,6 @@ class _UniffiFfiConverterOptionalTypeDesktopScope(_UniffiConverterRustBuffer):
             return None
         elif flag == 1:
             return _UniffiFfiConverterTypeDesktopScope.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-class _UniffiFfiConverterOptionalUInt64(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterUInt64.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterUInt64.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterUInt64.read(buf)
         else:
             raise InternalError("Unexpected flag byte for optional type")
 

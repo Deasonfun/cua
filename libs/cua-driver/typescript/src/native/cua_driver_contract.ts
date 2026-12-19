@@ -56,7 +56,16 @@ const FfiConverterTypeActionDeliveryMode = (() => {
 
 export type ActionDelivery = {
     mode: ActionDeliveryMode,
-    deliveredCount?: number
+    deliveredCount?: number,
+    /**
+     * Whether the input was dispatched to the target. The canonical
+     * projection sets this when the action's dispatch returned success
+     * (H-094 review: the platform legacy `delivery: "success"` key was
+     * previously dropped by the projection). `None` means the projection
+     * did not observe a dispatch result — consumers must not read absence
+     * as failure.
+     */
+    dispatched?: boolean
 }
 
 /**
@@ -81,16 +90,19 @@ const FfiConverterTypeActionDelivery = (() => {
         read(from: RustBuffer): TypeName {
             return {
                 mode: FfiConverterTypeActionDeliveryMode.read(from),
-                deliveredCount: FfiConverterOptionalUInt32.read(from)
+                deliveredCount: FfiConverterOptionalUInt32.read(from),
+                dispatched: FfiConverterOptionalBoolean.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterTypeActionDeliveryMode.write(value.mode, into);
             FfiConverterOptionalUInt32.write(value.deliveredCount, into);
+            FfiConverterOptionalBoolean.write(value.dispatched, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterTypeActionDeliveryMode.allocationSize(value.mode) +
-             FfiConverterOptionalUInt32.allocationSize(value.deliveredCount);
+             FfiConverterOptionalUInt32.allocationSize(value.deliveredCount) +
+             FfiConverterOptionalBoolean.allocationSize(value.dispatched);
 
         }
     };
@@ -573,7 +585,16 @@ export type ActionResult = {
      * JSON object. Absent when the flag is off, so default results are
      * unchanged.
      */
-    fastPath?: string
+    fastPath?: string,
+    /**
+     * Wall-clock milliseconds of the whole tool invocation, from tool
+     * entry (argument validation and target resolution) to the reported
+     * result — the driver's full cost for the action, not only input
+     * dispatch. Present only when the producing platform path measured the
+     * action (for example the Linux AT-SPI click path); absent otherwise,
+     * so default results are unchanged (H-094).
+     */
+    elapsedMs?: bigint
 }
 
 /**
@@ -582,6 +603,7 @@ export type ActionResult = {
 export const ActionResult = (() => {
     const defaults = () => ({
         committed: undefined,
+        elapsedMs: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<ActionResult, ReturnType<typeof defaults>>(defaults);
@@ -608,7 +630,8 @@ const FfiConverterTypeActionResult = (() => {
                 committed: FfiConverterOptionalTypeActionCommit.read(from),
                 hint: FfiConverterOptionalString.read(from),
                 nextCall: FfiConverterOptionalTypeActionNextCall.read(from),
-                fastPath: FfiConverterOptionalString.read(from)
+                fastPath: FfiConverterOptionalString.read(from),
+                elapsedMs: FfiConverterOptionalUInt64.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -623,6 +646,7 @@ const FfiConverterTypeActionResult = (() => {
             FfiConverterOptionalString.write(value.hint, into);
             FfiConverterOptionalTypeActionNextCall.write(value.nextCall, into);
             FfiConverterOptionalString.write(value.fastPath, into);
+            FfiConverterOptionalUInt64.write(value.elapsedMs, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterTypeActionEffect.allocationSize(value.effect) +
@@ -635,7 +659,8 @@ const FfiConverterTypeActionResult = (() => {
              FfiConverterOptionalTypeActionCommit.allocationSize(value.committed) +
              FfiConverterOptionalString.allocationSize(value.hint) +
              FfiConverterOptionalTypeActionNextCall.allocationSize(value.nextCall) +
-             FfiConverterOptionalString.allocationSize(value.fastPath);
+             FfiConverterOptionalString.allocationSize(value.fastPath) +
+             FfiConverterOptionalUInt64.allocationSize(value.elapsedMs);
 
         }
     };
@@ -6949,6 +6974,9 @@ const FfiConverterTypePlatform = (() => {
 // FfiConverter for number | undefined
 const FfiConverterOptionalUInt32 = new FfiConverterOptional(FfiConverterUInt32);
 
+// FfiConverter for boolean | undefined
+const FfiConverterOptionalBoolean = new FfiConverterOptional(FfiConverterBool);
+
 // FfiConverter for string | undefined
 const FfiConverterOptionalString = new FfiConverterOptional(FfiConverterString);
 
@@ -6973,6 +7001,9 @@ const FfiConverterOptionalTypeActionCommit = new FfiConverterOptional(FfiConvert
 // FfiConverter for ActionNextCall | undefined
 const FfiConverterOptionalTypeActionNextCall = new FfiConverterOptional(FfiConverterTypeActionNextCall);
 
+// FfiConverter for bigint | undefined
+const FfiConverterOptionalUInt64 = new FfiConverterOptional(FfiConverterUInt64);
+
 // FfiConverter for number | undefined
 const FfiConverterOptionalFloat64 = new FfiConverterOptional(FfiConverterFloat64);
 
@@ -6981,9 +7012,6 @@ const FfiConverterOptionalTypeClickButton = new FfiConverterOptional(FfiConverte
 
 // FfiConverter for Array<string>
 const FfiConverterSequenceString = new FfiConverterArray(FfiConverterString);
-
-// FfiConverter for boolean | undefined
-const FfiConverterOptionalBoolean = new FfiConverterOptional(FfiConverterBool);
 
 // FfiConverter for CursorEffectSetting | undefined
 const FfiConverterOptionalTypeCursorEffectSetting = new FfiConverterOptional(FfiConverterTypeCursorEffectSetting);
@@ -7005,9 +7033,6 @@ const FfiConverterOptionalTypeActionTarget = new FfiConverterOptional(FfiConvert
 
 // FfiConverter for DesktopScope | undefined
 const FfiConverterOptionalTypeDesktopScope = new FfiConverterOptional(FfiConverterTypeDesktopScope);
-
-// FfiConverter for bigint | undefined
-const FfiConverterOptionalUInt64 = new FfiConverterOptional(FfiConverterUInt64);
 
 // FfiConverter for Array<string> | undefined
 const FfiConverterOptionalSequenceString = new FfiConverterOptional(FfiConverterSequenceString);

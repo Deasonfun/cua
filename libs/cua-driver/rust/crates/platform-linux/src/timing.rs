@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Opt-in per-action stage diagnostics for the driver's work paths.
 //!
 //! H-094: the element-click path once spent a fixed ~6 s proving window
@@ -64,9 +67,17 @@ impl ActionTimings {
 
     /// Close the stage that has been running since the previous call (or
     /// since [`ActionTimings::start`] for the first one) and start the next.
+    ///
+    /// When diagnostics are enabled (`CUA_DRIVER_TIMING`), each closed stage
+    /// also emits one gated stderr line via [`log_stage`], so an operator
+    /// debugging latency sees the per-stage breakdown in the daemon log even
+    /// though the canonical public result is a closed contract. With the
+    /// gate unset (the default) this records the stage and nothing else.
     pub fn stage(&mut self, name: &'static str) {
         let now = Instant::now();
-        self.stages.push((name, now - self.closed_at));
+        let duration = now - self.closed_at;
+        log_stage(name, duration);
+        self.stages.push((name, duration));
         self.closed_at = now;
     }
 

@@ -1561,7 +1561,11 @@ fn gnome50_portal_crop(
         ));
     }
     let frame = &layout.frame;
-    if frame.width <= 0 || frame.height <= 0 {
+    // `width`/`height` are unsigned: `<= 0` is exactly `== 0`, and clippy's
+    // `absurd_extreme_comparisons` (a `-D warnings` CI gate) refuses the
+    // former. Pre-existing since H-092; fixed here so the workspace clippy
+    // check stays green (H-094 cycle 2).
+    if frame.width == 0 || frame.height == 0 {
         return Err(unproven(
             "the desktop layout reports empty output geometry".to_owned(),
         ));

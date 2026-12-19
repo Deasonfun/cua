@@ -8811,9 +8811,14 @@ const FAST_PROOF_MAX_HOPS: usize = 48;
 ///
 /// `Decided` carries exactly the result a fresh walk would produce for this
 /// element — including its refusals — so the fast path can never turn a
-/// fail-closed case into a proof. `Inconclusive` means the climb could not
-/// answer with the walk's confidence; the caller falls back to the bounded
-/// walk, which stays the authority.
+/// fail-closed case into a proof. It decides only when the element is live,
+/// its `Parent` chain reaches the application, the climbed frame resolves to
+/// the frame the token recorded (the walk's identity match), and the frame
+/// is among the application's current seeds. `Inconclusive` means the climb
+/// could not answer with the walk's confidence — a broken or exhausted
+/// chain, a menu ancestor whose open/closed state decides the walk's
+/// pruning, a frame that left the seed list — and the caller falls back to
+/// the bounded walk, which stays the authority.
 enum FastMembership {
     Decided(Result<()>),
     Inconclusive,
@@ -8830,10 +8835,28 @@ enum Climb {
     /// The element is the application object itself, which a fresh walk
     /// never visits: its identity match would not find it either.
     Absent,
+    /// The chain passed through a `menu` node strictly above the element.
+    /// The walk prunes closed menus, so the element's membership depends on
+    /// menu state the climb cannot judge: the bounded walk decides instead
+    /// of the fast path proving (H-094 review).
+    MenuAncestor,
     /// A hop could not be resolved (failed, timed out, the chain ended
     /// early, or the bound was reached): the chain is not evidence either
     /// way, and the bounded walk decides.
     Inconclusive,
+}
+
+/// One hop of the parent-chain climb: the `Parent` link taken from the node
+/// plus that node's role as the bus reports it (`None` is a failed role
+/// read, which the walk treats as a non-menu role).
+///
+/// The role is what keeps the climb inside the walk's freshness rules: an
+/// element under a `menu` ancestor sits in a subtree the walk prunes when
+/// the menu is closed, and only the walk knows that menu's state (H-094
+/// review).
+struct ClimbHop {
+    parent: Option<RawObjectRef>,
+    role: Option<String>,
 }
 
 /// Climb `Parent` links from `start` toward `app`, at most `max_hops` hops
@@ -8845,45 +8868,65 @@ enum Climb {
 /// node of every window. That enumeration is what used to consume the whole
 /// [`INDEX_RESOLVE_BUDGET`] on every element click (H-094).
 ///
-/// `parent_of` resolves one link the way [`raw_parent`] does: outer `None`
-/// is a failed or timed-out read, inner `None` the end of the chain.
+/// `probe_of` resolves one hop the way the walk's own reads do: `None` is a
+/// failed or timed-out read, and a hop's `parent` is `None` at the end of
+/// the chain. A `menu` role strictly above `start` is also not evidence:
+/// the walk prunes closed menus, so the element's membership depends on
+/// menu state the climb cannot judge, and the bounded walk decides instead.
 async fn climb_parent_chain<F, Fut>(
     start: RawObjectRef,
     app: &RawObjectRef,
     max_hops: usize,
-    mut parent_of: F,
+    mut probe_of: F,
 ) -> Climb
 where
     F: FnMut(RawObjectRef) -> Fut,
-    Fut: std::future::Future<Output = Option<Option<RawObjectRef>>>,
+    Fut: std::future::Future<Output = Option<ClimbHop>>,
 {
     if start.name == app.name && start.path == app.path {
         return Climb::Absent;
     }
     let started = std::time::Instant::now();
     let mut current = start;
+    let mut first = true;
     for _ in 0..max_hops {
         let remaining = FAST_PROOF_BUDGET.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Climb::Inconclusive;
         }
-        let link = match tokio::time::timeout(remaining, parent_of(current.clone())).await {
-            Ok(link) => link,
+        let hop = match tokio::time::timeout(remaining, probe_of(current.clone())).await {
+            Ok(hop) => hop,
             Err(_) => return Climb::Inconclusive,
         };
         // A failed or timed-out read is not evidence of anything.
-        let Some(link) = link else {
+        let Some(hop) = hop else {
             return Climb::Inconclusive;
         };
         // A toolkit whose chain ends before the application is not evidence
         // either: the walk finds elements by traversal, not by `Parent`
         // links, so an unusually behaved chain must not refuse anything.
-        let Some(parent) = link else {
+        let Some(parent) = hop.parent else {
             return Climb::Inconclusive;
         };
         if parent.name == app.name && parent.path == app.path {
             return Climb::Frame(current);
         }
+        // A `menu` strictly above the element is a node the walk may prune
+        // when closed: the element's membership depends on menu state the
+        // climb cannot judge, so the bounded walk decides instead of the
+        // fast path proving. The start element's own role is not checked —
+        // the walk visits a menu node itself and only refuses to descend
+        // into it. A failed role read is the walk's unreadable-role case:
+        // not a menu, the chain continues.
+        if !first
+            && hop
+                .role
+                .as_deref()
+                .is_some_and(|role| role.eq_ignore_ascii_case("menu"))
+        {
+            return Climb::MenuAncestor;
+        }
+        first = false;
         current = parent;
     }
     Climb::Inconclusive
@@ -8900,6 +8943,17 @@ fn frame_seed_position(seeds: &[RawObjectRef], frame: &RawObjectRef) -> Option<u
     seeds
         .iter()
         .position(|seed| seed.name == frame.name && seed.path == frame.path)
+}
+
+/// Whether the frame the climb reached is the frame the token recorded,
+/// compared the way the walk's identity match does (H-094 review): the
+/// token carries the frame's bus name and path as the snapshot resolved
+/// them, and an element under a different frame than the token recorded is
+/// not found by the walk either. `climbed` must already be resolved through
+/// [`identity_ref`] (a unique name is itself; a well-known name pins to its
+/// current owner), so the comparison is in the walk's identity space.
+fn climbed_frame_is_token_frame(climbed: &RawObjectRef, identity: &super::AtspiIdentity) -> bool {
+    climbed.name == identity.frame_bus_name && climbed.path == identity.frame_path
 }
 
 /// H-094 fast window-membership proof for an element token on native
@@ -8981,15 +9035,27 @@ async fn fast_window_membership(
         path: resolved.app.inner().path().to_string(),
     };
     let zconn = conn.connection();
-    // One `Parent` property read per hop, each bounded by the remaining fast
-    // budget: a hung read falls to the walk instead of stalling the click.
+    // One `Parent` property read plus one role read per hop, each bounded
+    // by the remaining fast budget: a hung read falls to the walk instead
+    // of stalling the click. The role is what keeps elements under
+    // walk-pruned collapsed-menu ancestors out of the fast path's verdict
+    // (H-094 review).
     let climb = climb_parent_chain(
         raw_ref(&element_ref),
         &app_ref,
         FAST_PROOF_MAX_HOPS,
         |object| async move {
-            match call(raw_parent(zconn, &object)).await {
-                Some(Ok(link)) => Some(link),
+            let acc = match call(accessible_via_bus(conn, &object)).await {
+                Some(Ok(acc)) => acc,
+                _ => return None,
+            };
+            let (parent_r, role_r) =
+                tokio::join!(call(raw_parent(zconn, &object)), call(acc.get_role_name()));
+            match parent_r {
+                Some(Ok(link)) => Some(ClimbHop {
+                    parent: link,
+                    role: role_r.and_then(Result::ok),
+                }),
                 Some(Err(_)) | None => None,
             }
         },
@@ -9005,9 +9071,28 @@ async fn fast_window_membership(
             ))));
         }
         // A broken, exhausted, or unusually behaved chain is not evidence;
-        // the bounded walk decides.
-        Climb::Inconclusive => return FastMembership::Inconclusive,
+        // a menu ancestor is decided the same way: the walk's closed-menu
+        // pruning depends on menu state the climb cannot judge.
+        Climb::Inconclusive | Climb::MenuAncestor => return FastMembership::Inconclusive,
     };
+    // The walk's identity match compares the token's recorded frame
+    // (`frame_bus_name` / `frame_path`) against the frame the element is
+    // actually under; an element under a different window than the token
+    // recorded is not found by the walk either (its `visited` entry carries
+    // the new frame and the comparison fails). Resolve the climbed frame's
+    // name the way the walk's `identity_ref` does before comparing: a
+    // unique name is itself, a well-known name pins to its current owner.
+    let mut frame_owners = std::collections::HashMap::new();
+    let Some(climbed_frame) = identity_ref(conn, &frame, &mut frame_owners).await else {
+        // The frame's bus name no longer resolves to an owner: not evidence
+        // either way, the walk decides.
+        return FastMembership::Inconclusive;
+    };
+    if !climbed_frame_is_token_frame(&climbed_frame, identity) {
+        return FastMembership::Decided(Err(anyhow::Error::new(WindowMembershipUnproven(
+            "the element is no longer under the window its token recorded",
+        ))));
+    }
     let Some(element_frame) = frame_seed_position(&seeds, &frame) else {
         // The frame is not among the application's current children (a
         // window opened or closed since the token was taken): the walk
@@ -9022,8 +9107,13 @@ async fn fast_window_membership(
     } else {
         resolve_window_frame(conn, pid, xid, &seeds).await
     };
-    // The walk's exact membership rule for the same inputs: the fast path
-    // can never prove what a fresh walk would refuse.
+    // The walk's exact membership rule for the same inputs: the frame
+    // ordinal, the window scope, and the GNOME shell-window check. Getting
+    // here means the element is live, its chain reaches this application,
+    // the climbed frame resolves to the frame the token recorded, and the
+    // frame is among the application's current seeds — the same inputs the
+    // walk's identity match compares, so this rule decides exactly what a
+    // fresh walk would decide.
     FastMembership::Decided(window_element_membership(
         Some(element_frame),
         scoped_frame,
@@ -9041,7 +9131,16 @@ async fn fast_window_membership(
 
 #[cfg(test)]
 mod fast_proof_tests {
-    use super::{climb_parent_chain, frame_seed_position, Climb, RawObjectRef};
+    use super::{
+        climb_parent_chain, climbed_frame_is_token_frame, frame_seed_position, Climb, ClimbHop,
+        RawObjectRef,
+    };
+
+    /// One probe-table row: the object path, its parent link (`None` at the
+    /// end of the chain), and the role the bus reports for it (`None` when
+    /// the role read failed). A type alias keeps the resolver signature
+    /// readable and clippy's `type_complexity` gate quiet.
+    type Probe<'a> = (&'a str, Option<(&'a str, &'a str)>, Option<&'a str>);
 
     fn obj(path: &str) -> RawObjectRef {
         RawObjectRef {
@@ -9050,21 +9149,29 @@ mod fast_proof_tests {
         }
     }
 
-    /// A parent-link resolver over a fixed table. An object missing from
-    /// the table is a failed or timed-out read (`None`); a `None` value is
-    /// the end of the chain (`Some(None)`).
+    /// A parent-link + role probe over a fixed table. An object missing from
+    /// the table is a failed or timed-out read (`None`); a `None` parent is
+    /// the end of the chain. The third field is the object's role as the bus
+    /// reports it; `None` is a failed role read, which the walk treats as a
+    /// non-menu role.
     fn resolver<'a>(
-        links: &'a [(&'a str, Option<(&'a str, &'a str)>)],
-    ) -> impl FnMut(RawObjectRef) -> std::future::Ready<Option<Option<RawObjectRef>>> + 'a {
+        probes: &'a [Probe<'a>],
+    ) -> impl FnMut(RawObjectRef) -> std::future::Ready<Option<ClimbHop>> + 'a {
         move |object: RawObjectRef| {
             std::future::ready(
-                match links.iter().find(|(child, _)| *child == object.path) {
+                match probes.iter().find(|(child, _, _)| *child == object.path) {
                     None => None,
-                    Some((_, Some((name, path)))) => Some(Some(RawObjectRef {
-                        name: (*name).to_owned(),
-                        path: (*path).to_owned(),
-                    })),
-                    Some((_, None)) => Some(None),
+                    Some((_, Some((name, path)), role)) => Some(ClimbHop {
+                        parent: Some(RawObjectRef {
+                            name: (*name).to_owned(),
+                            path: (*path).to_owned(),
+                        }),
+                        role: role.map(|role| (*role).to_owned()),
+                    }),
+                    Some((_, None, _)) => Some(ClimbHop {
+                        parent: None,
+                        role: None,
+                    }),
                 },
             )
         }
@@ -9074,11 +9181,11 @@ mod fast_proof_tests {
     async fn climb_names_the_frame_directly_under_the_application() {
         // element -> frame -> application: the climb stops at the frame,
         // which is the window a fresh walk attributes the element to.
-        let links = [
-            ("/el", Some((":1.50", "/frame"))),
-            ("/frame", Some((":1.50", "/app"))),
+        let probes = [
+            ("/el", Some((":1.50", "/frame")), Some("push button")),
+            ("/frame", Some((":1.50", "/app")), Some("frame")),
         ];
-        let climb = climb_parent_chain(obj("/el"), &obj("/app"), 48, resolver(&links)).await;
+        let climb = climb_parent_chain(obj("/el"), &obj("/app"), 48, resolver(&probes)).await;
         assert_eq!(climb, Climb::Frame(obj("/frame")));
     }
 
@@ -9102,8 +9209,8 @@ mod fast_proof_tests {
     async fn climb_chain_ending_before_the_application_is_inconclusive() {
         // A toolkit whose chain ends early must not refuse anything: the
         // walk finds elements by traversal, not by Parent links.
-        let links = [("/el", None)];
-        let climb = climb_parent_chain(obj("/el"), &obj("/app"), 48, resolver(&links)).await;
+        let probes = [("/el", None, None)];
+        let climb = climb_parent_chain(obj("/el"), &obj("/app"), 48, resolver(&probes)).await;
         assert_eq!(climb, Climb::Inconclusive);
     }
 
@@ -9111,16 +9218,55 @@ mod fast_proof_tests {
     async fn climb_hop_bound_is_inconclusive() {
         // The bound keeps the fast path from adding an unbounded wait: a
         // chain longer than the bound falls back to the walk.
-        let links = [
-            ("/el", Some((":1.50", "/a"))),
-            ("/a", Some((":1.50", "/b"))),
-            ("/b", Some((":1.50", "/c"))),
-            ("/c", Some((":1.50", "/app"))),
+        let probes = [
+            ("/el", Some((":1.50", "/a")), Some("panel")),
+            ("/a", Some((":1.50", "/b")), Some("panel")),
+            ("/b", Some((":1.50", "/c")), Some("panel")),
+            ("/c", Some((":1.50", "/app")), Some("frame")),
         ];
-        let climb = climb_parent_chain(obj("/el"), &obj("/app"), 3, resolver(&links)).await;
+        let climb = climb_parent_chain(obj("/el"), &obj("/app"), 3, resolver(&probes)).await;
         assert_eq!(climb, Climb::Inconclusive);
-        let climb = climb_parent_chain(obj("/el"), &obj("/app"), 4, resolver(&links)).await;
+        let climb = climb_parent_chain(obj("/el"), &obj("/app"), 4, resolver(&probes)).await;
         assert_eq!(climb, Climb::Frame(obj("/c")));
+    }
+
+    #[tokio::test]
+    async fn climb_under_a_menu_ancestor_is_not_a_proof() {
+        // The walk prunes closed menus, so an element under a `menu`
+        // ancestor depends on menu state the climb cannot judge: the bounded
+        // walk decides instead of the fast path proving (H-094 review). This
+        // is the stale closed-menu-token class a fresh walk would refuse.
+        let probes = [
+            ("/el", Some((":1.50", "/menu")), Some("push button")),
+            ("/menu", Some((":1.50", "/frame")), Some("menu")),
+            ("/frame", Some((":1.50", "/app")), Some("frame")),
+        ];
+        let climb = climb_parent_chain(obj("/el"), &obj("/app"), 48, resolver(&probes)).await;
+        assert_eq!(climb, Climb::MenuAncestor);
+    }
+
+    #[tokio::test]
+    async fn climb_of_a_menu_element_itself_is_not_pruned() {
+        // The walk visits a menu node itself and only refuses to descend
+        // into it: the start element's own role never prunes the climb.
+        let probes = [
+            ("/menu", Some((":1.50", "/frame")), Some("menu")),
+            ("/frame", Some((":1.50", "/app")), Some("frame")),
+        ];
+        let climb = climb_parent_chain(obj("/menu"), &obj("/app"), 48, resolver(&probes)).await;
+        assert_eq!(climb, Climb::Frame(obj("/frame")));
+    }
+
+    #[tokio::test]
+    async fn climb_failed_role_read_is_not_a_menu_verdict() {
+        // A failed role read is the walk's unreadable-role case: not a
+        // menu, the chain continues.
+        let probes = [
+            ("/el", Some((":1.50", "/menu")), Some("push button")),
+            ("/menu", Some((":1.50", "/app")), None),
+        ];
+        let climb = climb_parent_chain(obj("/el"), &obj("/app"), 48, resolver(&probes)).await;
+        assert_eq!(climb, Climb::Frame(obj("/menu")));
     }
 
     #[test]
@@ -9133,6 +9279,35 @@ mod fast_proof_tests {
         // A window opened or closed since the token was taken is not a
         // seed: the caller falls back to the walk instead of guessing.
         assert_eq!(frame_seed_position(&seeds, &obj("/gone")), None);
+    }
+
+    #[test]
+    fn climbed_frame_must_match_the_frame_the_token_recorded() {
+        // The walk's identity match compares the token's recorded frame
+        // against the frame the element is actually under; an element under
+        // a different window than the token recorded is not found by the
+        // walk either (H-094 review).
+        let identity = super::super::AtspiIdentity {
+            bus_name: ":1.50".to_owned(),
+            path: "/el".to_owned(),
+            frame_bus_name: ":1.50".to_owned(),
+            frame_path: "/frame".to_owned(),
+        };
+        // The frame the climb reached, resolved the way the walk resolves
+        // it (a unique name is itself).
+        assert!(climbed_frame_is_token_frame(&obj("/frame"), &identity));
+        // A different window: the element is no longer under the window the
+        // token recorded.
+        assert!(!climbed_frame_is_token_frame(
+            &obj("/other-frame"),
+            &identity
+        ));
+        // The same path under another bus name is another frame.
+        let other_bus = RawObjectRef {
+            name: ":1.99".to_owned(),
+            path: "/frame".to_owned(),
+        };
+        assert!(!climbed_frame_is_token_frame(&other_bus, &identity));
     }
 }
 
@@ -9164,7 +9339,7 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
             // case the climb cannot decide.
             if let WindowElement::Identity(identity) = &element {
                 let proof_started = std::time::Instant::now();
-                let fast = fast_window_membership(&conn, pid, xid, identity, &shell_windows).await;
+                let fast = fast_window_membership(conn, pid, xid, identity, &shell_windows).await;
                 crate::timing::log_stage("window_proof_fast", proof_started.elapsed());
                 match fast {
                     FastMembership::Decided(result) => {

@@ -644,6 +644,14 @@ pub struct ActionDelivery {
     pub mode: ActionDeliveryMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_count: Option<u32>,
+    /// Whether the input was dispatched to the target. The canonical
+    /// projection sets this when the action's dispatch returned success
+    /// (H-094 review: the platform legacy `delivery: "success"` key was
+    /// previously dropped by the projection). `None` means the projection
+    /// did not observe a dispatch result — consumers must not read absence
+    /// as failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Enum)]
@@ -783,10 +791,12 @@ pub struct ActionResult {
     )]
     #[schemars(schema_with = "object_schema")]
     pub fast_path: Option<String>,
-    /// Wall-clock milliseconds from action dispatch to reported result.
-    /// Present only when the producing platform path measured the action
-    /// (for example the Linux AT-SPI click path); absent otherwise, so
-    /// default results are unchanged (H-094).
+    /// Wall-clock milliseconds of the whole tool invocation, from tool
+    /// entry (argument validation and target resolution) to the reported
+    /// result — the driver's full cost for the action, not only input
+    /// dispatch. Present only when the producing platform path measured the
+    /// action (for example the Linux AT-SPI click path); absent otherwise,
+    /// so default results are unchanged (H-094).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[uniffi(default = None)]
     pub elapsed_ms: Option<u64>,
@@ -985,6 +995,7 @@ mod tests {
             delivery: Some(ActionDelivery {
                 mode: ActionDeliveryMode::Background,
                 delivered_count: None,
+                dispatched: None,
             }),
             evidence: Some(vec![ActionEvidence {
                 kind: ActionEvidenceKind::ValueReadback,
@@ -1324,6 +1335,7 @@ mod tests {
         result.delivery = Some(ActionDelivery {
             mode: ActionDeliveryMode::Foreground,
             delivered_count: None,
+            dispatched: None,
         });
         assert_eq!(
             result.validate_invariants(),
