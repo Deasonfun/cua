@@ -371,6 +371,18 @@ fn isolated_outcome_with_elapsed(mut outcome: ToolResult, elapsed_ms: u64) -> To
     outcome
 }
 
+/// H-096: the isolated branch's awaited-dispatch composition, extracted so
+/// `isolated_route_never_claims_dispatch_on_a_refusal` drives the same
+/// composition the branch executes. Protocol refusals arrive from the
+/// dispatch future as `Ok(json!({"ok": false, ...}))`, so the branch's `Ok`
+/// arm is this call alone and delivery acknowledgement stays exactly where
+/// `hyprland_input_result` sets it; re-adding `record.dispatched =
+/// Some(true)` to this composition fails the refusal regression test
+/// instead of slipping through (H-094 review-001).
+fn isolated_dispatch_outcome(result: anyhow::Result<Value>, elapsed_ms: u64) -> ToolResult {
+    isolated_outcome_with_elapsed(isolated_hyprland_result(result), elapsed_ms)
+}
+
 fn foreground_ax_click_unknown(pid: u32, idx: usize) -> ToolResult {
     atspi_outcome_unknown(
         format!(
@@ -498,10 +510,16 @@ fn isolated_route_never_claims_dispatch_on_a_refusal() {
     // to the canonical record. A refusal reply acknowledges no delivery, so
     // `dispatched` must not become `true` anywhere on this path, and the
     // public projection must carry no delivery block for a refused action.
-    let refusal = isolated_hyprland_result(Ok(json!(
-        {"ok": false, "code": "lane_busy", "detail": "lane busy"}
-    )));
-    let outcome = isolated_outcome_with_elapsed(refusal, 42);
+    // H-096 review-001: drive the branch's actual composition —
+    // `isolated_dispatch_outcome`, which the branch's `Ok` arm calls alone —
+    // with the payload form protocol refusals really arrive in
+    // (`Ok({"ok": false, ...})` from the dispatch future), so re-adding
+    // `record.dispatched = Some(true)` to the branch's composition fails
+    // here rather than only failing a helper-level mutation.
+    let outcome = isolated_dispatch_outcome(
+        Ok(json!({"ok": false, "code": "lane_busy", "detail": "lane busy"})),
+        42,
+    );
     let record = outcome.action_record.as_ref().expect("record");
     assert_ne!(record.dispatched, Some(true));
     assert_eq!(record.elapsed_ms, Some(42));
@@ -520,9 +538,9 @@ fn isolated_route_never_claims_dispatch_on_a_refusal() {
 fn isolated_route_keeps_dispatch_acknowledged_on_success() {
     // The companion guarantee (H-094 review-002): a success reply IS an
     // acknowledged dispatch, so the projection must keep reporting it and
-    // the elapsed cost rides along on the same record.
-    let success =
-        isolated_outcome_with_elapsed(isolated_hyprland_result(Ok(json!({"ok": true}))), 7);
+    // the elapsed cost rides along on the same record. H-096: driven through
+    // the same composition the branch executes.
+    let success = isolated_dispatch_outcome(Ok(json!({"ok": true})), 7);
     let record = success.action_record.as_ref().expect("record");
     assert_eq!(record.dispatched, Some(true));
     assert_eq!(record.elapsed_ms, Some(7));
@@ -1647,13 +1665,24 @@ impl Tool for ClickTool {
                         Ok(dispatch) => dispatch,
                         Err(refusal) => return refusal,
                     };
-                timings.stage("isolated_dispatch");
+                // H-096: close the `isolated_dispatch` stage only after the
+                // await resolves, so the stage measures the awaited Hyprland
+                // dispatch (including the coordinate resolution inside the
+                // isolated task) like `input_dispatch` and
+                // `pointer_dispatch` do, instead of only the spawn cost
+                // (H-094 review-001). Both arms close it: a task error is
+                // also a dispatch that ran, mirroring the AT-SPI timeout arm.
                 return match dispatch.await {
-                    Ok(result) => isolated_outcome_with_elapsed(
-                        isolated_hyprland_result(result),
-                        timings.elapsed_ms() as u64,
-                    ),
-                    Err(error) => isolated_hyprland_task_error(error, false),
+                    // The branch's composition is this call alone, through
+                    // the pure function the refusal regression test drives.
+                    Ok(result) => {
+                        timings.stage("isolated_dispatch");
+                        isolated_dispatch_outcome(result, timings.elapsed_ms() as u64)
+                    }
+                    Err(error) => {
+                        timings.stage("isolated_dispatch");
+                        isolated_hyprland_task_error(error, false)
+                    }
                 };
             }
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
