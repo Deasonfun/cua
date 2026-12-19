@@ -180,6 +180,80 @@ pub(crate) mod test_env {
             crate::desktop::reclassify();
         }
     }
+
+    /// Present a Hyprland Wayland session to the classifier: a non-empty
+    /// `WAYLAND_DISPLAY` plus `HYPRLAND_INSTANCE_SIGNATURE` classify as
+    /// Hyprland, the native-Wayland opt-in and the experimental input
+    /// protocol enable the isolated input route, and `CUA_INJECT_SOCKET` is
+    /// removed because it would classify the session as Injected instead.
+    /// `DISPLAY` points at a server that cannot exist so X11 paths fail
+    /// fast instead of reaching a host session.
+    ///
+    /// The AT-SPI buses are severed for the same reason: `DBUS_SESSION_BUS_ADDRESS`
+    /// and `AT_SPI_BUS_ADDRESS` are removed and `XDG_RUNTIME_DIR` pointed at a
+    /// path that cannot exist, so `shared_connection()` fails with a plain
+    /// connection error. An element-level D-Bus failure would instead be
+    /// wrapped as `CachedElementGone` and refused as a stale token before the
+    /// isolated route runs; a dead bus is the only failure that falls through
+    /// to it hermetically. Shares the X11 overrides' lock; every variable it
+    /// touches is restored on drop, even on panic.
+    pub(crate) fn hyprland_wayland_session() -> HyprlandSessionOverride {
+        let lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        const TOUCHED: [&str; 9] = [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            "CUA_DRIVER_RS_ENABLE_WAYLAND",
+            "CUA_DRIVER_EXPERIMENTAL_HYPRLAND_INPUT",
+            "CUA_INJECT_SOCKET",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "AT_SPI_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+        ];
+        let previous: Vec<(&'static str, Option<OsString>)> = TOUCHED
+            .iter()
+            .map(|name| (*name, std::env::var_os(name)))
+            .collect();
+        let guard = HyprlandSessionOverride {
+            previous,
+            _lock: lock,
+        };
+        std::env::set_var("DISPLAY", ":9999999");
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+        std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", "hec-test-session");
+        std::env::set_var("CUA_DRIVER_RS_ENABLE_WAYLAND", "1");
+        std::env::set_var("CUA_DRIVER_EXPERIMENTAL_HYPRLAND_INPUT", "1");
+        std::env::remove_var("CUA_INJECT_SOCKET");
+        std::env::remove_var("DBUS_SESSION_BUS_ADDRESS");
+        std::env::remove_var("AT_SPI_BUS_ADDRESS");
+        // A per-process path that cannot hold a bus socket: zbus finds no
+        // session bus and `shared_connection()` fails fast.
+        std::env::set_var(
+            "XDG_RUNTIME_DIR",
+            format!("/run/user/h096-hermetic-{}", std::process::id()),
+        );
+        crate::desktop::reclassify();
+        guard
+    }
+
+    pub(crate) struct HyprlandSessionOverride {
+        previous: Vec<(&'static str, Option<OsString>)>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for HyprlandSessionOverride {
+        fn drop(&mut self) {
+            for (name, value) in &self.previous {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            crate::desktop::reclassify();
+        }
+    }
 }
 
 /// Pure WSL-detection predicate, split out from [`is_wsl`] so both branches

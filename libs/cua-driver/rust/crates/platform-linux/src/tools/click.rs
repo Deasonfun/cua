@@ -549,6 +549,145 @@ fn isolated_route_keeps_dispatch_acknowledged_on_success() {
     assert_eq!(value["delivery"]["dispatched"], json!(true));
 }
 
+/// H-096 review-001: the branch-site refusal regression. This drives the
+/// real `ClickTool::invoke` through its isolated Hyprland branch through
+/// the existing environment and snapshot seams — no test-only switch and
+/// no host input. The Hyprland session presentation enables the isolated
+/// input route, the admitted lifecycle satisfies the branch's spawn, and
+/// the cached element's absent bounds make the isolated task's coordinate
+/// resolution fail: the dispatch future answers with an error the
+/// protocol never acknowledged. The contract under test is the branch's
+/// own composition — re-adding `record.dispatched = Some(true)` inside
+/// the branch (not the helper) fails here, and the transport assertion
+/// proves the branch really ran.
+#[cfg(test)]
+#[tokio::test]
+async fn isolated_branch_never_claims_dispatch_when_called_through_the_tool() {
+    use crate::atspi::native::ObjectRef;
+    use crate::atspi::snapshot::{forget_window, update_snapshot};
+    use crate::atspi::{AtspiIdentity, AtspiNode};
+    use crate::test_env::hyprland_wayland_session;
+    use cua_driver_core::action_record::{ActionEffect, ActionTransport, ActualDelivery};
+    use cua_driver_core::element_token::token_for;
+    use cua_driver_core::session::{self, SessionClientKind, SessionTransport};
+
+    // Distinct from the token_window_scope_tests fixtures so the process
+    // side index cannot collide with them.
+    const PID: u32 = 515_160;
+    const WINDOW: u64 = 7;
+    const INDEX: usize = 5;
+
+    // Present a Hyprland session with the experimental input protocol and
+    // an unreachable X11 display; every variable is restored on drop.
+    let _session = hyprland_wayland_session();
+    assert!(
+        crate::wayland::hyprland_input::enabled(),
+        "the Hyprland session seam must enable the isolated input route"
+    );
+
+    // The admitted lifecycle the branch's spawn requires for its session.
+    let sid = "hec-h096-isolated-branch";
+    let owner = "hec-h096-isolated-branch-transport";
+    let _caller = session::begin_session_dispatch(
+        sid,
+        None,
+        owner,
+        true,
+        SessionTransport::McpStdio,
+        SessionClientKind::Mcp,
+    )
+    .expect("begin the isolated branch's session dispatch");
+
+    let tool = ClickTool {
+        state: ToolState::new(),
+    };
+    // A cached-snapshot element token: on a Hyprland session the window
+    // membership proof is not required, and the element's absent bounds
+    // make the isolated task's coordinate resolution fail without any
+    // real AT-SPI object answering for the fake bus name.
+    let snapshot = update_snapshot(
+        PID,
+        WINDOW,
+        &[AtspiNode {
+            element_index: Some(INDEX),
+            role: "text".into(),
+            name: None,
+            value: None,
+            checked: None,
+            enabled: Some(true),
+            selected: None,
+            focused: None,
+            description: None,
+            document_uri: None,
+            actions: Vec::new(),
+            element_key: 0,
+            identity: Some(AtspiIdentity {
+                bus_name: ":1.42".into(),
+                path: "/hec_h096_branch/text".into(),
+                frame_bus_name: ":1.42".into(),
+                frame_path: "/hec_h096_branch".into(),
+            }),
+            depth: 0,
+            parent_element_index: None,
+            in_web_content: false,
+            object_ref: Some(ObjectRef {
+                bus: ":1.42".into(),
+                path: "/hec_h096_branch/text".into(),
+            }),
+        }],
+        &[],
+    );
+    let snapshot_id = tool.state.snapshots.publish(PID as i32, WINDOW, snapshot);
+    let args = json!({
+        "pid": PID,
+        "element_token": token_for(snapshot_id, INDEX),
+        "_session_id": sid,
+        "_transport_session_id": owner,
+    });
+
+    let result = tool.invoke(args).await;
+    forget_window(PID, WINDOW);
+
+    assert_eq!(
+        result.is_error,
+        Some(true),
+        "the unacknowledged dispatch must be an error result"
+    );
+    let record = result
+        .action_record
+        .as_ref()
+        .expect("the isolated branch produced an action record");
+    assert_eq!(
+        record.transport,
+        ActionTransport::LinuxHyprlandIsolatedInput,
+        "the call must have gone through the isolated branch"
+    );
+    assert_eq!(record.effect, ActionEffect::Unverifiable);
+    assert_eq!(
+        record.actual_delivery,
+        Some(ActualDelivery::Unknown),
+        "an unacknowledged dispatch reports unknown delivery"
+    );
+    assert_ne!(
+        record.dispatched,
+        Some(true),
+        "the branch claimed a dispatch the protocol never acknowledged"
+    );
+    let public = record.public_result().expect("valid record");
+    let value = serde_json::to_value(&public).expect("serialize");
+    assert_ne!(
+        value["delivery"]["dispatched"],
+        json!(true),
+        "an unacknowledged dispatch must not publish a dispatch claim: {value}"
+    );
+    let structured = result
+        .structured_content
+        .as_ref()
+        .expect("structured result");
+    assert_eq!(structured["code"], json!("background_unavailable"));
+    assert_eq!(structured["reason"], json!("transport_or_protocol_error"));
+}
+
 #[cfg(test)]
 #[test]
 fn hyprland_foreground_semantic_click_preserves_pointer_gestures() {
