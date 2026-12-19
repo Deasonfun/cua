@@ -8908,16 +8908,16 @@ where
         let Some(parent) = hop.parent else {
             return Climb::Inconclusive;
         };
-        if parent.name == app.name && parent.path == app.path {
-            return Climb::Frame(current);
-        }
         // A `menu` strictly above the element is a node the walk may prune
         // when closed: the element's membership depends on menu state the
         // climb cannot judge, so the bounded walk decides instead of the
-        // fast path proving. The start element's own role is not checked —
-        // the walk visits a menu node itself and only refuses to descend
-        // into it. A failed role read is the walk's unreadable-role case:
-        // not a menu, the chain continues.
+        // fast path proving. This check precedes the application-arrival
+        // check (H-094 review-002): a `menu` that is a direct child of the
+        // application is pruned by the walk exactly the same when closed,
+        // so the fast path must not prove it there either. The start
+        // element's own role is not checked — the walk visits a menu node
+        // itself and only refuses to descend into it. A failed role read is
+        // the walk's unreadable-role case: not a menu, the chain continues.
         if !first
             && hop
                 .role
@@ -8925,6 +8925,9 @@ where
                 .is_some_and(|role| role.eq_ignore_ascii_case("menu"))
         {
             return Climb::MenuAncestor;
+        }
+        if parent.name == app.name && parent.path == app.path {
+            return Climb::Frame(current);
         }
         first = false;
         current = parent;
@@ -9243,6 +9246,33 @@ mod fast_proof_tests {
         ];
         let climb = climb_parent_chain(obj("/el"), &obj("/app"), 48, resolver(&probes)).await;
         assert_eq!(climb, Climb::MenuAncestor);
+    }
+
+    #[tokio::test]
+    async fn climb_under_a_menu_that_is_a_direct_child_of_the_application_is_not_a_proof() {
+        // The standard shape of a menu-popup toplevel: element -> menu ->
+        // application. The walk prunes a closed `menu` node in exactly this
+        // topology too, so the fast path must not prove it either
+        // (H-094 review-002): the menu check must run before the
+        // application-arrival check, or the fast path proves a token the
+        // fresh walk refuses.
+        let probes = [
+            ("/el", Some((":1.50", "/menu")), Some("push button")),
+            ("/menu", Some((":1.50", "/app")), Some("menu")),
+        ];
+        let climb = climb_parent_chain(obj("/el"), &obj("/app"), 48, resolver(&probes)).await;
+        assert_eq!(climb, Climb::MenuAncestor);
+    }
+
+    #[tokio::test]
+    async fn climb_of_a_menu_that_is_a_direct_child_of_the_application_is_a_frame() {
+        // The start element's own role never prunes the climb: a menu token
+        // whose menu node is a direct child of the application is the window
+        // a fresh walk attributes it to (H-094 review-002), so the climb
+        // still proves that frame.
+        let probes = [("/menu", Some((":1.50", "/app")), Some("menu"))];
+        let climb = climb_parent_chain(obj("/menu"), &obj("/app"), 48, resolver(&probes)).await;
+        assert_eq!(climb, Climb::Frame(obj("/menu")));
     }
 
     #[tokio::test]

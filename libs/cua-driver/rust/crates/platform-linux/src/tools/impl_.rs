@@ -3475,7 +3475,12 @@ pub(crate) fn hyprland_input_result(result: anyhow::Result<Value>, foreground: b
     };
     match result {
         Ok(value) if value["ok"] == true => {
-            let outcome = record(ActionEffect::Unverifiable).actual_delivery(actual);
+            // The protocol acknowledged the dispatch (H-094 review-002):
+            // `dispatched` states exactly that acknowledgement, and no
+            // other path on this route claims delivery.
+            let outcome = record(ActionEffect::Unverifiable)
+                .actual_delivery(actual)
+                .dispatched(true);
             if value["admission"] == "user" {
                 let detail = "Admitted by the user's hyprland-apps.txt, not qualified by Cua.";
                 ToolResult::text(format!(
@@ -3550,9 +3555,14 @@ pub(crate) fn hyprland_input_result(result: anyhow::Result<Value>, foreground: b
             // stop stay reported, so a caller does not read them as unsent.
             let partial = delivered.filter(|_| value["effect"] == "partial");
             let outcome = if let Some(count) = partial {
+                // The compositor acknowledged these packets before the
+                // stop, so delivery is reported for exactly what landed
+                // (H-094 review-002); an unacknowledged stop below keeps
+                // `dispatched` absent.
                 record(ActionEffect::Partial)
                     .actual_delivery(actual)
                     .delivered_count(count)
+                    .dispatched(true)
             } else {
                 value["effect"] = json!("refused");
                 value
@@ -3598,7 +3608,11 @@ pub(crate) fn hyprland_input_result(result: anyhow::Result<Value>, foreground: b
                 .actual_delivery(ActualDelivery::Unknown)
                 .detail(error.to_string());
             if let Some(count) = count {
-                outcome = outcome.delivered_count(count);
+                // The protocol acknowledged these gesture phases before
+                // the transport ended, so delivery is reported for exactly
+                // what landed (H-094 review-002); an unacknowledged
+                // unknown keeps `dispatched` absent.
+                outcome = outcome.delivered_count(count).dispatched(true);
             }
             let outcome = outcome
                 .build()

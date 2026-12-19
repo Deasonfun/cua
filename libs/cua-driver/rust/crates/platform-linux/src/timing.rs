@@ -15,9 +15,11 @@
 //!   the AT-SPI backend).
 //!
 //! Both are inert unless `CUA_DRIVER_TIMING` is set to a value other than
-//! `0` or empty. With the variable unset — the default — no stage is
-//! measured, recorded, serialized, or logged, and normal output is
-//! byte-identical to before this module existed.
+//! `0` or empty. Stage recording itself is unconditional — one `Instant`
+//! per stage, which never changes what an action measures for itself — but
+//! with the variable unset, the default, no stage is serialized into
+//! structured output or logged, so normal output is byte-identical to
+//! before this module existed.
 
 use std::time::{Duration, Instant};
 
@@ -184,5 +186,43 @@ mod tests {
         assert!(timings.stages[0].1 <= timings.elapsed());
         assert!(timings.stages[1].1 <= timings.elapsed());
         assert!(timings.elapsed_ms() < 1_000);
+    }
+
+    #[test]
+    fn timing_gate_reads_the_environment_end_to_end() {
+        // H-094 review-002: the pure parser above cannot prove the gate is
+        // actually wired to the process environment. Drive the real gate:
+        // with `CUA_DRIVER_TIMING` unset the report is absent; any other
+        // non-`0` value turns it on; `0` turns it back off. Restore
+        // whatever the process started with, even on panic.
+        let previous = std::env::var_os(TIMING_ENV);
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var(TIMING_ENV, value),
+                    None => std::env::remove_var(TIMING_ENV),
+                }
+            }
+        }
+        let _restore = Restore(previous);
+
+        std::env::remove_var(TIMING_ENV);
+        assert!(!diagnostics_enabled());
+        let mut timings = ActionTimings::start("click.element");
+        timings.stage("resolve");
+        assert!(timings.json().is_none());
+
+        std::env::set_var(TIMING_ENV, "1");
+        assert!(diagnostics_enabled());
+        let mut timings = ActionTimings::start("click.element");
+        timings.stage("resolve");
+        let json = timings.json().expect("enabled diagnostics must report");
+        assert_eq!(json["action"], serde_json::json!("click.element"));
+        assert_eq!(json["stages"].as_array().map(Vec::len), Some(1));
+
+        std::env::set_var(TIMING_ENV, "0");
+        assert!(!diagnostics_enabled());
+        assert!(ActionTimings::start("click.element").json().is_none());
     }
 }

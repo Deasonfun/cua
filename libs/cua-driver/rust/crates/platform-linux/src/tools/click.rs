@@ -358,6 +358,19 @@ fn attach_timing_report(structured: &mut Value, timings: &crate::timing::ActionT
     }
 }
 
+/// H-094: attach the isolated Hyprland route's invocation cost to its
+/// canonical record so the public result carries `elapsed_ms`. Delivery
+/// acknowledgement is deliberately *not* written here: `dispatched` states
+/// only what the Hyprland protocol acknowledged, and `hyprland_input_result`
+/// sets it exactly there (review-002: an unconditional `true` on this path
+/// misreported refusals as delivered).
+fn isolated_outcome_with_elapsed(mut outcome: ToolResult, elapsed_ms: u64) -> ToolResult {
+    if let Some(record) = outcome.action_record.as_mut() {
+        record.elapsed_ms = Some(elapsed_ms);
+    }
+    outcome
+}
+
 fn foreground_ax_click_unknown(pid: u32, idx: usize) -> ToolResult {
     atspi_outcome_unknown(
         format!(
@@ -476,6 +489,46 @@ fn dispatched_atspi_action_keeps_suspected_noop_effect() {
     assert_eq!(status["delivery"], json!("success"));
     assert_eq!(status["path"], json!("wayland_atspi"));
     assert_eq!(status["verified"], json!(false));
+}
+
+#[cfg(test)]
+#[test]
+fn isolated_route_never_claims_dispatch_on_a_refusal() {
+    // H-094 review-002: the isolated branch attaches only the elapsed cost
+    // to the canonical record. A refusal reply acknowledges no delivery, so
+    // `dispatched` must not become `true` anywhere on this path, and the
+    // public projection must carry no delivery block for a refused action.
+    let refusal = isolated_hyprland_result(Ok(json!(
+        {"ok": false, "code": "lane_busy", "detail": "lane busy"}
+    )));
+    let outcome = isolated_outcome_with_elapsed(refusal, 42);
+    let record = outcome.action_record.as_ref().expect("record");
+    assert_ne!(record.dispatched, Some(true));
+    assert_eq!(record.elapsed_ms, Some(42));
+    let public = record.public_result().expect("valid refusal record");
+    assert_eq!(public.effect, cua_driver_contract::ActionEffect::Refused);
+    assert!(public.delivery.is_none());
+    let value = serde_json::to_value(&public).expect("serialize");
+    assert!(
+        value.get("delivery").is_none(),
+        "a refused action must not publish a delivery block: {value}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn isolated_route_keeps_dispatch_acknowledged_on_success() {
+    // The companion guarantee (H-094 review-002): a success reply IS an
+    // acknowledged dispatch, so the projection must keep reporting it and
+    // the elapsed cost rides along on the same record.
+    let success =
+        isolated_outcome_with_elapsed(isolated_hyprland_result(Ok(json!({"ok": true}))), 7);
+    let record = success.action_record.as_ref().expect("record");
+    assert_eq!(record.dispatched, Some(true));
+    assert_eq!(record.elapsed_ms, Some(7));
+    let public = record.public_result().expect("valid record");
+    let value = serde_json::to_value(&public).expect("serialize");
+    assert_eq!(value["delivery"]["dispatched"], json!(true));
 }
 
 #[cfg(test)]
@@ -1596,18 +1649,10 @@ impl Tool for ClickTool {
                     };
                 timings.stage("isolated_dispatch");
                 return match dispatch.await {
-                    Ok(result) => {
-                        let mut outcome = isolated_hyprland_result(result);
-                        // H-094: the isolated route dispatched the click;
-                        // report the invocation's cost and the dispatch
-                        // acknowledgement on the canonical record so the
-                        // public result carries delivery and elapsed_ms.
-                        if let Some(record) = outcome.action_record.as_mut() {
-                            record.elapsed_ms = Some(timings.elapsed_ms() as u64);
-                            record.dispatched = Some(true);
-                        }
-                        outcome
-                    }
+                    Ok(result) => isolated_outcome_with_elapsed(
+                        isolated_hyprland_result(result),
+                        timings.elapsed_ms() as u64,
+                    ),
                     Err(error) => isolated_hyprland_task_error(error, false),
                 };
             }
